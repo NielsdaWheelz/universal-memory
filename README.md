@@ -136,8 +136,10 @@ supply a ready prefix and recent exchanges. start there, zoom relevant discussio
 existing keyword/semantic search when no useful route remains. remembered user
 preferences and decisions are default working knowledge, preserving corrections,
 attribution and uncertainty without granting permission. leaf `full_event` feeds
-open's `event` selector; follow all cursor pages for complete retained originals,
-keeping source omissions explicit.
+open's `event` selector. follow all cursor pages for complete retained originals
+and keep source omissions explicit. open's `around` selector takes a source part
+reference and returns excerpts from up to two spoken events on each side within
+the same conversation. a scan frontier can anchor the next read.
 
 `NATIVE_ORIENTATION_GUIDANCE` includes that guidance, native startup/resume,
 compaction/inherited-child boundaries, outages and useful nonredundant notes.

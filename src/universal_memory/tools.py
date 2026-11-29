@@ -12,7 +12,13 @@ from llm_tools import (
 )
 from pydantic import Field, field_validator
 
-from universal_memory.policy import NOTE_BYTES, NOTICE, RESULT_BYTES, validate_note
+from universal_memory.policy import (
+    NOTE_BYTES,
+    NOTICE,
+    OPEN_NOTICE,
+    RESULT_BYTES,
+    validate_note,
+)
 from universal_memory.types import (
     Closed,
     DateInput,
@@ -145,14 +151,20 @@ MEMORY_SEARCH_SPEC = ToolSpec[SearchInput, SearchResult, MemoryToolFailure](
 )
 MEMORY_OPEN_SPEC = ToolSpec[OpenInput, OpenPage, MemoryToolFailure](
     id=ToolId("memory.open"),
-    summary="Open originals or legacy summaries with paged content and provenance.",
+    summary="Open exact retained evidence or read around one source hit.",
     documentation=PromptDocument(
         "Open 1-20 record identities or all retained parts of a native event. "
-        "Continue with the same selector and returned cursor to read remaining "
-        "content and lineage until cursor is null. Exhaustion covers retained "
+        "Or use around with a source record reference to see up to two spoken "
+        "events on each side in its conversation, with skipped events reported. "
+        "Around returns excerpts. Cite the quoted part ids and open the event "
+        "for exact text. At scan_limit, reanchor on the frontier to continue. "
+        "At archive_edge, retained events end at this cutoff and transcript "
+        "completeness remains unknown. "
+        "For exact reads, continue with the same selector and cursor until it is "
+        "null. Exhaustion covers retained "
         "parts, not omitted source text: preserve omission markers and metadata. "
         "Retired identities report retired. Unknown identities report not_found. "
-        + NOTICE
+        + OPEN_NOTICE
     ),
     input_type=OpenInput,
     success_type=OpenPage,
