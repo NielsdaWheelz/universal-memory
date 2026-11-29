@@ -137,7 +137,9 @@ class PublicReadResults(unittest.TestCase):
             omitted_bytes=0,
             missing_embeddings=0,
         )
-        opened = OpenPage(notice=NOTICE, records=records, cursor=None, remaining=0)
+        opened = OpenPage(
+            notice=NOTICE, records=records, cursor=None, remaining=0, window=None
+        )
         for spec, page in ((MEMORY_SEARCH_SPEC, search), (MEMORY_OPEN_SPEC, opened)):
             self.assertEqual(
                 strict_encode(spec.success_type, spec.success_schema, page),

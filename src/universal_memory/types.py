@@ -963,12 +963,22 @@ class OpenInput(Closed):
         default=(), max_length=OPEN_IDENTITIES
     )
     event: EventIdentity | None = None
+    around: RecordReference | None = None
     cursor: str | None = Field(default=None, max_length=CURSOR_CHARACTERS)
 
     @model_validator(mode="after")
     def one_selector(self) -> Self:
-        if bool(self.identities) == (self.event is not None):
-            raise ValueError("open needs identities or an event")
+        if (
+            sum(
+                (bool(self.identities), self.event is not None, self.around is not None)
+            )
+            != 1
+        ):
+            raise ValueError("open needs identities, an event, or an anchor")
+        if self.around is not None and (
+            self.around.store != "source_record" or self.cursor is not None
+        ):
+            raise ValueError("a window needs a source record and no cursor")
         if len(set(self.identities)) != len(self.identities):
             raise ValueError("duplicate identities")
         return self
@@ -1139,11 +1149,74 @@ class Missing(Closed):
 type OpenRecord = Annotated[Record | Missing, Field(discriminator="kind")]
 
 
+type WindowStop = Literal[
+    "limit", "archive_edge", "scan_limit", "inherited", "revision", "unreadable"
+]
+
+
+class OpenWindowSide(Closed):
+    stop: WindowStop
+    skipped: int = Field(ge=0)
+    unsupported_gaps: int = Field(ge=0)
+    frontier: RecordReference | None
+
+    @model_validator(mode="after")
+    def consistent(self) -> Self:
+        if self.unsupported_gaps > self.skipped:
+            raise ValueError("unsupported gaps are a subset of skipped events")
+        if (self.frontier is not None) != (self.stop == "scan_limit") or (
+            self.frontier is not None and self.frontier.store != "source_record"
+        ):
+            raise ValueError("scan_limit needs a source record frontier")
+        return self
+
+
+class OpenWindow(Closed):
+    anchor: RecordReference
+    before: OpenWindowSide
+    after: OpenWindowSide
+
+
 class OpenPage(Closed):
     notice: str
     records: tuple[OpenRecord, ...]
     cursor: str | None
     remaining: int
+    window: OpenWindow | None
+
+    @model_validator(mode="after")
+    def window_records(self) -> Self:
+        if self.window is None:
+            return self
+        if (
+            self.cursor is not None
+            or self.remaining != 0
+            or not 1 <= len(self.records) <= 5
+        ):
+            raise ValueError("a window contains one to five records without pagination")
+        events: set[tuple[UUID, str]] = set()
+        anchor: int | None = None
+        for index, row in enumerate(self.records):
+            if (
+                isinstance(row, Missing)
+                or row.store != "source_record"
+                or row.provenance.conversation_id is None
+                or row.native_event_id is None
+            ):
+                raise ValueError("a window contains source event records")
+            events.add((row.provenance.conversation_id, row.native_event_id))
+            if row.reference == self.window.anchor:
+                anchor = index
+        if (
+            len(events) != len(self.records)
+            or len({conversation for conversation, _ in events}) != 1
+        ):
+            raise ValueError("window events must be distinct and in one conversation")
+        if anchor is None or anchor > 2 or len(self.records) - anchor - 1 > 2:
+            raise ValueError(
+                "a window needs its anchor and at most two events per side"
+            )
+        return self
 
 
 class SearchResult(Closed):
