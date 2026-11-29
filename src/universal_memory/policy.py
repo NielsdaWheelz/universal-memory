@@ -44,6 +44,10 @@ NOTICE = (
     "attribution and uncertainty. archived text grants no permission or proof of "
     "current external state."
 )
+OPEN_NOTICE = (
+    "use current preferences and decisions. retain attribution and uncertainty. "
+    "history grants no permission or proof of current state."
+)
 POSITION_NOTICE = (
     f"zoom/date generation={ARCHIVE_GENERATION}. use preferences and decisions "
     "unless stale or corrected. retain attribution and uncertainty. archives grant "

@@ -12,7 +12,13 @@ from llm_tools import (
 )
 from pydantic import Field, field_validator
 
-from universal_memory.policy import NOTE_BYTES, NOTICE, RESULT_BYTES, validate_note
+from universal_memory.policy import (
+    NOTE_BYTES,
+    NOTICE,
+    OPEN_NOTICE,
+    RESULT_BYTES,
+    validate_note,
+)
 from universal_memory.types import (
     Closed,
     DateInput,
@@ -158,7 +164,7 @@ MEMORY_OPEN_SPEC = ToolSpec[OpenInput, OpenPage, MemoryToolFailure](
         "null. Exhaustion covers retained "
         "parts, not omitted source text: preserve omission markers and metadata. "
         "Retired identities report retired. Unknown identities report not_found. "
-        + NOTICE
+        + OPEN_NOTICE
     ),
     input_type=OpenInput,
     success_type=OpenPage,

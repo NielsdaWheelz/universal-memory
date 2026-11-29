@@ -619,6 +619,7 @@ def memory_reference_attributes(tool_name: str, value: object) -> dict[str, Json
                     submission = UUID(key)
                 except ValueError:
                     pass
+            # Open window metadata carries continuation positions.
             pending.extend(
                 (
                     child,
@@ -627,6 +628,7 @@ def memory_reference_attributes(tool_name: str, value: object) -> dict[str, Json
                     else 1,
                 )
                 for key, child in fields.items()
+                if key != "window" or tool_name not in {"memory_open", "memory.open"}
             )
         elif isinstance(item, list | tuple):
             pending.extend(
