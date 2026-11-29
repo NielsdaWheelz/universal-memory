@@ -152,6 +152,8 @@ MEMORY_OPEN_SPEC = ToolSpec[OpenInput, OpenPage, MemoryToolFailure](
         "events on each side in its conversation, with skipped events reported. "
         "Around returns excerpts. Cite the quoted part ids and open the event "
         "for exact text. At scan_limit, reanchor on the frontier to continue. "
+        "At archive_edge, retained events end at this cutoff and transcript "
+        "completeness remains unknown. "
         "For exact reads, continue with the same selector and cursor until it is "
         "null. Exhaustion covers retained "
         "parts, not omitted source text: preserve omission markers and metadata. "
