@@ -67,6 +67,7 @@ from .types import (
     OpenPage,
     OpenWindow,
     OpenWindowSide,
+    Preview,
     Provenance,
     Record,
     RecordReference,
@@ -83,6 +84,7 @@ from .types import (
 type ResultSize = Callable[[dict[str, JsonValue]], int]
 type _OwnerSpan = tuple[UUID, int, int]
 _NOTE_PRODUCER: TypeAdapter[NoteProducer] = TypeAdapter(NoteProducer)
+_PREVIEW: TypeAdapter[Preview] = TypeAdapter(Preview)
 
 
 _HEAD = source_record.alias("event_head")
@@ -643,9 +645,17 @@ def _fits(page: OpenPage | SearchResult, size: ResultSize) -> bool:
     return max(encoded_size(wire), size(wire)) <= RESULT_BYTES
 
 
-def _preview(original: Record, allowance: int = PREVIEW_BYTES) -> Record:
+def preview(original: Record, allowance: int = PREVIEW_BYTES) -> Preview:
     text = clip_utf8(original.text, allowance)
-    return original.model_copy(update={"text": text, "clipped": text != original.text})
+    return _PREVIEW.validate_python(
+        {
+            **dict(original),
+            "text": text,
+            "clipped": text != original.text,
+            "ref": original.reference,
+            "full_event": original.event_reference,
+        }
+    )
 
 
 async def _retired_record(
@@ -779,15 +789,19 @@ async def _open_window(
     before, preceding = await _window_side(connection, anchor, cutoff, before=True)
     after, following = await _window_side(connection, anchor, cutoff, before=False)
     records = (*reversed(preceding), original, *following)
-    window = OpenWindow(anchor=identity, before=before, after=after)
     allowance = PREVIEW_BYTES
     while True:
         page = OpenPage(
             notice=OPEN_NOTICE,
-            records=tuple(_preview(row, allowance) for row in records),
+            records=(),
             cursor=None,
             remaining=0,
-            window=window,
+            window=OpenWindow(
+                anchor=identity,
+                before=before,
+                after=after,
+                records=tuple(preview(row, allowance) for row in records),
+            ),
         )
         if _fits(page, size):
             return page
@@ -816,12 +830,7 @@ def leaf_zoom(original: Record) -> ZoomResult:
     return ZoomResult(
         notice=POSITION_NOTICE,
         record=original,
-        full_event=EventIdentity(
-            conversation_id=original.provenance.conversation_id,
-            native_event_id=original.native_event_id,
-        )
-        if original.provenance.conversation_id and original.native_event_id
-        else None,
+        full_event=original.event_reference,
     )
 
 
@@ -1028,13 +1037,14 @@ async def search(
         for rank, identity in enumerate(ranking, 1):
             scores[identity] = scores.get(identity, 0) + 1 / (FUSION_K + rank)
     ordered = sorted(scores, key=lambda item: (-scores[item], item.store, item.id))
-    records: list[Record] = []
+    selected = ordered[: value.limit]
+    records: list[Preview] = []
     omitted_bytes = 0
-    for identity in ordered[: value.limit]:
+    for identity in selected:
         original = await record(connection, identity, cutoff)
         if original is None:
             raise MemoryError("unavailable")
-        clipped = _preview(original)
+        clipped = preview(original)
         page = SearchResult(
             notice=NOTICE,
             records=(*records, clipped),
@@ -1043,7 +1053,8 @@ async def search(
             candidates=len(scores),
             returned=len(records) + 1,
             omitted_limit=max(0, len(scores) - value.limit),
-            omitted_bytes=omitted_bytes,
+            # Account for the count even if all remaining hits fail to fit.
+            omitted_bytes=len(selected) - len(records) - 1,
             missing_embeddings=missing,
         )
         if not _fits(page, size):

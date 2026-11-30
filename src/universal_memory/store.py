@@ -55,6 +55,7 @@ from .types import (
     Event,
     Exchange,
     Lane,
+    NavigationNode,
     Node,
     Occurrence,
     OpenInput,
@@ -435,7 +436,11 @@ class MemoryStore:
             selected = items[offset:stop]
             return ViewPage(
                 notice=POSITION_NOTICE,
-                nodes=tuple(item for item in selected if isinstance(item, Node)),
+                nodes=tuple(
+                    NavigationNode.from_node(item, snapshot.generation)
+                    for item in selected
+                    if isinstance(item, Node)
+                ),
                 through=snapshot.through,
                 admitted_through=snapshot.admitted_through,
                 recent=tuple(item for item in selected if isinstance(item, Exchange)),
@@ -477,7 +482,12 @@ class MemoryStore:
                     raise MemoryError("unavailable")
                 result = ZoomResult(
                     notice=POSITION_NOTICE,
-                    nodes=tuple(tree.node(child, values[child]) for child in children),
+                    nodes=tuple(
+                        NavigationNode.from_node(
+                            tree.node(child, values[child]), ARCHIVE_GENERATION
+                        )
+                        for child in children
+                    ),
                 )
             else:
                 leaf = (
