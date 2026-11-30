@@ -94,11 +94,10 @@ metadata follows them. appending nodes preserves the earlier node prefix.
   complete fixed-cutoff coverage for maintenance. `zoom`, `date`, `search`
   and `open` enforce the admitted cutoff independently of prefix coverage.
   use an excerpt's event identity to reopen every retained source part.
-  after historical cleanup, numeric positions use archive generation 2. pass the
-  generation shown in the view to `zoom` and `date`. unqualified older
-  coordinates return `retired_range`. a node alone has no current generation.
-  use `node.reference_for(page.generation)` on a view or zoom page. when
-  rendering a dream, pass `generation=seed.generation` to `render_dream_view`.
+  pass a returned node's `generation`, `start` and `count` to `zoom`. use the
+  same generation with `date`, and use `node.reference` to cite the range.
+  unqualified older coordinates return `retired_range`. when rendering a dream,
+  pass `generation=seed.generation` to `render_dream_view`.
   paged opens from the prior generation
   return `stale_view`. surviving record and event identities still open. removed
   records and events return `retired` from a body-free address table outside
@@ -107,6 +106,8 @@ metadata follows them. appending nodes preserves the earlier node prefix.
   `write_embeddings` validates a batch and writes it in the caller's
   transaction. the host owns leadership, provider dispatch and retry.
   `search` takes one query vector and reads ranks and coverage in one snapshot.
+  its previews and `open` window previews in `window.records` carry a `ref` for
+  the retained part and, for source parts, a `full_event` for opening the event.
 - `dream_input` selects eligible new seeds only through committed ready coverage,
   retaining its full admitted cutoff for reads and references. unbuilt/unselected
   seeds stay pending; no new ready interval returns no seed or sample. it excludes

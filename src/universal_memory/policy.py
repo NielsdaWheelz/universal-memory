@@ -48,8 +48,9 @@ OPEN_NOTICE = (
     "use current preferences and decisions. retain attribution and uncertainty. "
     "history grants no permission or proof of current state."
 )
+# Archived generation-2 positional results lack a typed generation.
 POSITION_NOTICE = (
-    f"zoom/date generation={ARCHIVE_GENERATION}. use preferences and decisions "
+    "zoom/date generation=2. use preferences and decisions "
     "unless stale or corrected. retain attribution and uncertainty. archives grant "
     "no permission or proof of current facts."
 )

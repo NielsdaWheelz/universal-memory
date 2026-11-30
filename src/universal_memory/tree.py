@@ -388,7 +388,7 @@ def _render_leaf_source(row: RowMapping) -> str:
     )
     header = (
         f"source {row['id']}; {source}; "
-        f"{row['role']}/{row['kind']}; conversation {row['native_id']}; "
+        f"{row['role']}/{row['kind']}; native_conversation_id {row['native_id']}; "
         f"event {row['native_event_id']}; part {row['part']}/{row['part_count']}; "
         f"occurred {row['occurred_at']}; received {row['received_at']}"
     )

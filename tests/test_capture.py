@@ -32,6 +32,7 @@ from universal_memory.policy import (
     RESULT_BYTES,
     canonical_json,
 )
+from universal_memory.retrieval import preview
 from universal_memory.schema import (
     install_guards,
     memory_leaf,
@@ -112,6 +113,7 @@ class PublicReadResults(unittest.TestCase):
             ("note", None),
             ("summary", None),
         )
+        conversation_id = uuid4()
         records = tuple(
             build_record(
                 store={"note": "memory_log", "summary": "memory_summary"}.get(
@@ -121,14 +123,20 @@ class PublicReadResults(unittest.TestCase):
                 kind=kind,
                 text="",
                 role="unknown",
-                provenance=Provenance(synthesis=synthesis if kind == "note" else None),
+                provenance=Provenance(
+                    synthesis=synthesis if kind == "note" else None,
+                    conversation_id=(
+                        None if kind in {"note", "summary"} else conversation_id
+                    ),
+                ),
+                native_event_id=None if kind in {"note", "summary"} else kind,
                 attributes=attributes,
             )
             for kind, attributes in cases
         )
         search = SearchResult(
             notice=NOTICE,
-            records=records,
+            records=tuple(preview(record) for record in records),
             lexical_candidates=len(records),
             semantic_candidates=0,
             candidates=len(records),
@@ -486,22 +494,29 @@ class Capture(unittest.IsolatedAsyncioTestCase):
     async def test_positional_wires_preserve_their_original_generation(self) -> None:
         legacy = {"kind": "range", "start": 0, "count": 1}
         for notice, generation in ((NOTICE, 1), (POSITION_NOTICE, 2)):
+            node = {"start": 0, "count": 1, "text": "one"}
             wire = {
                 "notice": notice,
-                "nodes": [{"start": 0, "count": 1, "text": "one"}],
+                "nodes": [node],
                 "through": 1,
                 "admitted_through": 1,
                 "recent": [],
                 "cursor": None,
             }
-            page = ViewPage.model_validate_json(json.dumps(wire))
-            self.assertEqual(page.generation, generation)
-            node = page.nodes[0]
-            self.assertEqual(node.reference.generation, 1)
-            self.assertEqual(node.reference_for(page.generation).generation, generation)
             expected = {**legacy, "generation": 2} if generation == 2 else legacy
             attrs = memory_reference_attributes("memory.view", {"value": wire})
             self.assertEqual(attrs["references"], [expected])
+
+            current = {
+                **wire,
+                "notice": NOTICE,
+                "nodes": [{**node, "generation": generation}],
+            }
+            attrs = memory_reference_attributes("memory.view", {"value": current})
+            self.assertEqual(attrs["references"], [expected])
+            page = ViewPage.model_validate_json(json.dumps(current))
+            self.assertEqual(page.generation, generation)
+            self.assertEqual(page.nodes[0].reference.generation, generation)
 
             async def no_more(cursor: str) -> ViewPage:
                 raise AssertionError(cursor)

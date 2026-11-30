@@ -179,8 +179,8 @@ class EventIdentity(Closed):
 ArchiveGeneration = Literal[1, 2]
 
 
-def _generation_from_notice(notice: object) -> ArchiveGeneration:
-    return ARCHIVE_GENERATION if notice == POSITION_NOTICE else 1
+def _archived_range_generation(notice: object) -> ArchiveGeneration:
+    return 2 if notice == POSITION_NOTICE else 1
 
 
 class RangeReference(Closed):
@@ -619,16 +619,20 @@ def memory_reference_attributes(tool_name: str, value: object) -> dict[str, Json
                     submission = UUID(key)
                 except ValueError:
                     pass
-            # Open window metadata carries continuation positions.
+            # A window's previews are evidence. Its anchor and frontiers are navigation.
+            window = fields.get("window")
+            is_open = tool_name in {"memory_open", "memory.open"}
+            if is_open and isinstance(window, dict):
+                pending.append((cast(dict[str, object], window).get("records"), 1))
             pending.extend(
                 (
                     child,
-                    _generation_from_notice(fields.get("notice"))
+                    _archived_range_generation(fields.get("notice"))
                     if key == "nodes"
                     else 1,
                 )
                 for key, child in fields.items()
-                if key != "window" or tool_name not in {"memory_open", "memory.open"}
+                if key != "window" or not is_open
             )
         elif isinstance(item, list | tuple):
             pending.extend(
@@ -714,6 +718,20 @@ class Node(Closed):
 
     def reference_for(self, generation: ArchiveGeneration) -> RangeReference:
         return RangeReference(generation=generation, start=self.start, count=self.count)
+
+
+class NavigationNode(Node):
+    generation: ArchiveGeneration
+
+    @classmethod
+    def from_node(cls, node: Node, generation: ArchiveGeneration) -> Self:
+        return cls(
+            start=node.start, count=node.count, text=node.text, generation=generation
+        )
+
+    @property
+    def reference(self) -> RangeReference:
+        return self.reference_for(self.generation)
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -891,10 +909,10 @@ class DreamResult(Closed):
 class ViewPage(Closed):
     @property
     def generation(self) -> ArchiveGeneration:
-        return _generation_from_notice(self.notice)
+        return self.nodes[0].generation if self.nodes else ARCHIVE_GENERATION
 
     notice: str
-    nodes: tuple[Node, ...]
+    nodes: tuple[NavigationNode, ...]
     through: int
     admitted_through: int
     recent: tuple[Exchange, ...] = Field(max_length=RECENT_EXCHANGES)
@@ -904,6 +922,8 @@ class ViewPage(Closed):
     def continuation(self) -> Self:
         if self.cursor is not None and not (self.nodes or self.recent):
             raise ValueError("memory continuation has no items")
+        if any(node.generation != self.generation for node in self.nodes):
+            raise ValueError("view nodes must belong to the page generation")
         _view_end(
             self.nodes[0].start if self.nodes else 0,
             self.through,
@@ -1065,6 +1085,19 @@ class RecordBase(Closed):
     def reference(self) -> RecordReference:
         return RecordReference(store=self.store, id=self.id)
 
+    @property
+    def event_reference(self) -> EventIdentity | None:
+        conversation_id = self.provenance.conversation_id
+        if (
+            self.store != "source_record"
+            or conversation_id is None
+            or self.native_event_id is None
+        ):
+            return None
+        return EventIdentity(
+            conversation_id=conversation_id, native_event_id=self.native_event_id
+        )
+
 
 class TextRecord(RecordBase):
     kind: Literal["text"]
@@ -1132,6 +1165,66 @@ type Record = Annotated[
 _RECORD: TypeAdapter[Record] = TypeAdapter(Record)
 
 
+class PreviewFields(RecordBase):
+    ref: RecordReference
+    full_event: EventIdentity | None
+
+    @model_validator(mode="after")
+    def preview_references(self) -> Self:
+        if (
+            self.ref != self.reference
+            or self.full_event != self.event_reference
+            or (self.store == "source_record") != (self.full_event is not None)
+        ):
+            raise ValueError("preview references must identify the selected record")
+        return self
+
+
+class TextPreview(TextRecord, PreviewFields): ...
+
+
+class CallPreview(CallRecord, PreviewFields): ...
+
+
+class ResultPreview(ResultRecord, PreviewFields): ...
+
+
+class AttachmentPreview(AttachmentRecord, PreviewFields): ...
+
+
+class ContextPreview(ContextRecord, PreviewFields): ...
+
+
+class MemoryPreview(MemoryRecord, PreviewFields): ...
+
+
+class GapPreview(GapRecord, PreviewFields): ...
+
+
+class RevisionPreview(RevisionRecord, PreviewFields): ...
+
+
+class NotePreview(NoteRecord, PreviewFields): ...
+
+
+class SummaryPreview(SummaryRecord, PreviewFields): ...
+
+
+type Preview = Annotated[
+    TextPreview
+    | CallPreview
+    | ResultPreview
+    | AttachmentPreview
+    | ContextPreview
+    | MemoryPreview
+    | GapPreview
+    | RevisionPreview
+    | NotePreview
+    | SummaryPreview,
+    Field(discriminator="kind"),
+]
+
+
 def build_record(**values: object) -> Record:
     attributes = values.get("attributes")
     if attributes is not None:
@@ -1177,6 +1270,28 @@ class OpenWindow(Closed):
     anchor: RecordReference
     before: OpenWindowSide
     after: OpenWindowSide
+    records: tuple[Preview, ...] = Field(min_length=1, max_length=5)
+
+    @model_validator(mode="after")
+    def window_records(self) -> Self:
+        events: set[EventIdentity] = set()
+        anchor: int | None = None
+        for index, row in enumerate(self.records):
+            if row.full_event is None:
+                raise ValueError("a window contains source event records")
+            events.add(row.full_event)
+            if row.ref == self.anchor:
+                anchor = index
+        if (
+            len(events) != len(self.records)
+            or len({event.conversation_id for event in events}) != 1
+        ):
+            raise ValueError("window events must be distinct and in one conversation")
+        if anchor is None or anchor > 2 or len(self.records) - anchor - 1 > 2:
+            raise ValueError(
+                "a window needs its anchor and at most two events per side"
+            )
+        return self
 
 
 class OpenPage(Closed):
@@ -1187,43 +1302,17 @@ class OpenPage(Closed):
     window: OpenWindow | None
 
     @model_validator(mode="after")
-    def window_records(self) -> Self:
-        if self.window is None:
-            return self
-        if (
-            self.cursor is not None
-            or self.remaining != 0
-            or not 1 <= len(self.records) <= 5
+    def window_is_complete(self) -> Self:
+        if self.window is not None and (
+            self.records or self.cursor is not None or self.remaining != 0
         ):
-            raise ValueError("a window contains one to five records without pagination")
-        events: set[tuple[UUID, str]] = set()
-        anchor: int | None = None
-        for index, row in enumerate(self.records):
-            if (
-                isinstance(row, Missing)
-                or row.store != "source_record"
-                or row.provenance.conversation_id is None
-                or row.native_event_id is None
-            ):
-                raise ValueError("a window contains source event records")
-            events.add((row.provenance.conversation_id, row.native_event_id))
-            if row.reference == self.window.anchor:
-                anchor = index
-        if (
-            len(events) != len(self.records)
-            or len({conversation for conversation, _ in events}) != 1
-        ):
-            raise ValueError("window events must be distinct and in one conversation")
-        if anchor is None or anchor > 2 or len(self.records) - anchor - 1 > 2:
-            raise ValueError(
-                "a window needs its anchor and at most two events per side"
-            )
+            raise ValueError("a window carries its own records without pagination")
         return self
 
 
 class SearchResult(Closed):
     notice: str
-    records: tuple[Record, ...]
+    records: tuple[Preview, ...]
     lexical_candidates: int
     semantic_candidates: int
     candidates: int
@@ -1234,12 +1323,8 @@ class SearchResult(Closed):
 
 
 class ZoomResult(Closed):
-    @property
-    def generation(self) -> ArchiveGeneration:
-        return _generation_from_notice(self.notice)
-
     notice: str
-    nodes: tuple[Node, ...] = ()
+    nodes: tuple[NavigationNode, ...] = ()
     record: Record | None = None
     full_event: EventIdentity | None = None
 
