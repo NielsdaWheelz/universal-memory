@@ -89,7 +89,14 @@ memory_lane = Table(
     Column("provider", Text, nullable=False),
     Column("activated_at", DateTime(timezone=True), nullable=False),
     Column("last_inventory_at", DateTime(timezone=True)),
-    CheckConstraint("provider IN ('codex', 'claude', 'jarvis')", name="provider"),
+    CheckConstraint(
+        "provider IN ('codex', 'claude', 'antigravity', 'jarvis')", name="provider"
+    ),
+    CheckConstraint(
+        "(provider = 'antigravity') = (account = 'antigravity-personal') "
+        "AND (provider <> 'antigravity' OR machine = 'macbook')",
+        name="antigravity_identity",
+    ),
     CheckConstraint(
         literal_column("machine").in_(get_args(Machine.__value__)), name="machine"
     ),
@@ -125,7 +132,13 @@ source_conversation = Table(
     ),
     UniqueConstraint("provider", "native_id"),
     CheckConstraint(
-        "provider IN ('codex', 'claude', 'jarvis', 'nexus')", name="provider"
+        "provider IN ('codex', 'claude', 'antigravity', 'jarvis', 'nexus')",
+        name="provider",
+    ),
+    CheckConstraint(
+        "(provider = 'antigravity') = (account = 'antigravity-personal') "
+        "AND (provider <> 'antigravity' OR machine = 'macbook')",
+        name="antigravity_identity",
     ),
     CheckConstraint(
         "(provider = 'nexus' AND capture_id IS NOT NULL AND machine IS NULL "
@@ -142,18 +155,20 @@ source_conversation = Table(
         name="checkpoint_pair",
     ),
     CheckConstraint(
-        "checkpoint_capture_digest IS NULL OR (provider IN ('codex','claude') "
+        "checkpoint_capture_digest IS NULL OR "
+        "(provider IN ('codex','claude','antigravity') "
         "AND checkpoint_event_id IS NOT NULL "
         "AND checkpoint_capture_digest ~ '^[0-9a-f]{64}$')",
         name="capture_digest",
     ),
     CheckConstraint(
         "capture_generation >= 0 AND (capture_generation = 0 OR "
-        "(provider IN ('codex','claude') AND baseline_error IS NULL))",
+        "(provider IN ('codex','claude','antigravity') AND baseline_error IS NULL))",
         name="capture_generation",
     ),
     CheckConstraint(
-        "NOT worker_excluded OR provider IN ('codex','claude')", name="worker_excluded"
+        "NOT worker_excluded OR provider IN ('codex','claude','antigravity')",
+        name="worker_excluded",
     ),
     CheckConstraint(
         literal_column("baseline_error").is_(None)
@@ -161,7 +176,7 @@ source_conversation = Table(
         name="baseline_error",
     ),
     CheckConstraint(
-        "baseline_error IS NULL OR (provider IN ('codex','claude') "
+        "baseline_error IS NULL OR (provider IN ('codex','claude','antigravity') "
         "AND capture_after_event_id IS NULL AND checkpoint_event_id IS NULL "
         "AND checkpoint_native_digest IS NULL AND last_read_at IS NULL "
         "AND capture_error IS NULL)",
@@ -388,7 +403,8 @@ SOURCE_GUARD = """
                  'checkpoint_capture_digest','last_read_at','capture_error',
                  'capture_generation']) THEN
               RAISE EXCEPTION 'source conversation identity is immutable';
-            ELSIF OLD.provider IN ('codex','claude') AND NEW IS DISTINCT FROM OLD
+            ELSIF OLD.provider IN ('codex','claude','antigravity')
+                  AND NEW IS DISTINCT FROM OLD
                   AND NEW.capture_generation <> OLD.capture_generation + 1 THEN
               RAISE EXCEPTION 'native capture progress must advance its generation';
             END IF;

@@ -118,7 +118,8 @@ def _render_exchange(exchange: Exchange) -> str:
         )
         role = (
             "terminal user-role"
-            if excerpt.role == "owner" and excerpt.provider in {"codex", "claude"}
+            if excerpt.role == "owner"
+            and excerpt.provider in {"codex", "claude", "antigravity"}
             else excerpt.role
         )
         lines.append(

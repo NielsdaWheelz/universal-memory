@@ -44,8 +44,8 @@ from .policy import (
     validate_association,
 )
 
-type NativeProvider = Literal["codex", "claude", "jarvis"]
-type Provider = Literal["codex", "claude", "jarvis", "nexus"]
+type NativeProvider = Literal["codex", "claude", "antigravity", "jarvis"]
+type Provider = Literal["codex", "claude", "antigravity", "jarvis", "nexus"]
 type Store = Literal["source_record", "memory_log", "memory_summary"]
 type Role = Literal["owner", "assistant", "peer", "tool", "host", "unknown"]
 type Kind = Literal[
@@ -86,6 +86,7 @@ type Account = Literal[
     "claude-personal",
     "claude-work",
     "claude-work2",
+    "antigravity-personal",
     "jarvis",
 ]
 
@@ -99,6 +100,12 @@ type BaselineError = Literal[
 ]
 
 
+def supports_account(machine: Machine, account: Account) -> bool:
+    if account == "antigravity-personal":
+        return machine == "macbook"
+    return account != "jarvis" or machine == "devbox"
+
+
 class Lane(Closed):
     machine: Machine
     account: Account
@@ -106,7 +113,7 @@ class Lane(Closed):
 
     @model_validator(mode="after")
     def consistent(self) -> Self:
-        if (self.account == "jarvis" and self.machine != "devbox") or (
+        if not supports_account(self.machine, self.account) or (
             self.account.split("-", 1)[0] != self.provider
         ):
             raise ValueError("lane provider mismatch")
