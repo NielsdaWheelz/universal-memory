@@ -1,377 +1,241 @@
 from __future__ import annotations
 
-import heapq
-import logging
-from collections.abc import Callable, Mapping, Sequence
-from functools import cmp_to_key
-from itertools import batched, pairwise
-from time import perf_counter
-from typing import cast
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from typing import Literal, cast
+from uuid import UUID, uuid4
 
-from llm_tools import prompt_json_text
-from sqlalchemy import delete, insert, select, text, tuple_, update
+from sqlalchemy import (
+    BigInteger,
+    and_,
+    delete,
+    exists,
+    func,
+    insert,
+    or_,
+    select,
+    update,
+)
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from .archive import lock_state
+from .graph import (
+    GraphNode as GraphNode,
+)
+from .graph import (
+    ViewSize as ViewSize,
+)
+from .graph import (
+    compaction_context,
+    graph_entry,
+)
+from .graph import (
+    graph_children as graph_children,
+)
+from .graph import (
+    graph_edges as graph_edges,
+)
+from .graph import (
+    graph_frontier as graph_frontier,
+)
+from .graph import (
+    graph_frontier_ids as graph_frontier_ids,
+)
+from .graph import (
+    graph_node as graph_node,
+)
+from .graph import (
+    graph_nodes as graph_nodes,
+)
+from .graph import (
+    graph_revision as graph_revision,
+)
 from .policy import (
-    ARCHIVE_GENERATION,
-    COMPACT_LOWER_BYTES,
-    COMPACT_UPPER_BYTES,
-    COMPACTION_BATCH_SIZE,
+    COMPACTION_CALLS,
     COMPACTION_READY_WINDOW,
-    MAIN_LOWER_BYTES,
-    MAIN_UPPER_BYTES,
+    COMPACTION_RETRY_SECONDS,
+    EMBEDDING_BATCH_SIZE,
     NODE_HARD_BYTES,
     MemoryError,
     bounded_text,
     canonical_json,
     utf8_size,
+    validate_embedding,
 )
 from .schema import (
+    memory_compaction_work,
     memory_leaf,
     memory_log,
     memory_node,
+    memory_node_child,
     memory_state,
-    memory_summary,
     source_conversation,
     source_record,
 )
-from .types import (
-    ArchiveGeneration,
-    CompactionBatch,
-    CompactionTask,
-    Node,
-    RangeReference,
-)
 
-type Key = tuple[int, int]
-type ViewSize = Callable[[str], int]
-
-LOGGER = logging.getLogger(__name__)
+# Candidate calibration is separate from historical archive search.
+PAIR_SIMILARITY = 0.65
+_WORK_LEASE_SECONDS = 360
 
 
-def key(start: int, count: int) -> Key:
-    RangeReference(start=start, count=count)
-    return count.bit_length() - 1, start // count
+@dataclass(frozen=True, slots=True)
+class WorkTask:
+    work_id: int
+    kind: Literal["leaf", "merge"]
+    source: str
+    children: tuple[GraphNode, ...]
+    context: str
+    context_through: int
+    input_digest: str
+    claim: UUID
+    attempts: int
+    diagnostic: str | None
 
 
-def node(key: Key, text: str) -> Node:
-    level, index = key
-    return Node(start=index * 2**level, count=2**level, text=text)
+@dataclass(frozen=True, slots=True)
+class WorkBatch:
+    tasks: tuple[WorkTask, ...]
+    copies: tuple[WorkTask, ...]
+    progressed: bool = False
+
+    @property
+    def context(self) -> str:
+        return self.tasks[0].context if self.tasks else ""
+
+    @property
+    def context_through(self) -> int:
+        return self.tasks[0].context_through if self.tasks else 0
 
 
-def _render_lines(nodes: Sequence[Node]) -> str:
-    return "\n".join(
-        f"{item.start}+{item.count}|{prompt_json_text(item.text)}" for item in nodes
+@dataclass(frozen=True, slots=True)
+class NodeEmbeddingTask:
+    work_id: int
+    node_id: int
+    text: str
+    model: str
+    input_digest: str
+    claim: UUID
+    attempts: int
+
+
+@dataclass(frozen=True, slots=True)
+class NodeEmbeddingBatch:
+    tasks: tuple[NodeEmbeddingTask, ...]
+    reused: int
+
+
+def _digest(packet: Mapping[str, object]) -> str:
+    # IDs may occupy the full PostgreSQL bigint range. Keep them as strings in
+    # canonical digest input rather than relying on interoperable JSON numbers.
+    return sha256(canonical_json(dict(packet)).encode()).hexdigest()
+
+
+def _lease(now: datetime) -> datetime:
+    return now + timedelta(seconds=_WORK_LEASE_SECONDS)
+
+
+def _bound(total: int, cutoff: int | None) -> int:
+    if cutoff is None:
+        return total
+    if type(cutoff) is not int or not 0 <= cutoff <= total:
+        raise MemoryError("invalid_input")
+    return cutoff
+
+
+def _work_at_cutoff(cutoff: int):
+    return or_(
+        memory_compaction_work.c.leaf_position < cutoff,
+        memory_node.c.last_position < cutoff,
     )
 
 
-def render(
-    nodes: Sequence[Node], through: int, *, generation: ArchiveGeneration = 1
-) -> str:
-    return f"historical evidence\n{_render_lines(nodes)}\ncoverage [0,{through})" + (
-        f", generation={generation}" if generation != 1 else ""
+def _compaction_at_cutoff(cutoff: int):
+    packet = memory_compaction_work.c.packet
+    return and_(
+        _work_at_cutoff(cutoff),
+        or_(
+            packet.is_(None), packet["source_through"].astext.cast(BigInteger) <= cutoff
+        ),
     )
 
 
-def render_dream_view(
-    nodes: Sequence[Node], start: int, end: int, *, generation: ArchiveGeneration = 1
-) -> str:
-    return (
-        f"new historical evidence\n{_render_lines(nodes)}\n"
-        f"eligible physical interval [{start},{end})"
-        + (f", generation={generation}" if generation != 1 else "")
-    )
-
-
-def rendered_size(
-    nodes: Sequence[Node], through: int, view_size: ViewSize = utf8_size
-) -> int:
-    return view_size(render(nodes, through, generation=ARCHIVE_GENERATION))
-
-
-async def texts(connection: AsyncConnection, keys: Sequence[Key]) -> dict[Key, str]:
-    if not keys:
-        return {}
-    rows = (
+async def _work_row(connection: AsyncConnection, work_id: int) -> RowMapping:
+    row = (
         (
             await connection.execute(
-                select(memory_node).where(
-                    tuple_(memory_node.c.level, memory_node.c.node_index).in_(keys)
-                )
+                select(memory_compaction_work)
+                .where(memory_compaction_work.c.id == work_id)
+                .with_for_update()
             )
         )
         .mappings()
-        .all()
+        .one_or_none()
     )
-    return {
-        (cast(int, row["level"]), cast(int, row["node_index"])): cast(str, row["text"])
-        for row in rows
-    }
+    if row is None:
+        raise MemoryError("not_found")
+    return row
 
 
-def frontier(value: object) -> list[Key]:
-    if not isinstance(value, list):
-        raise MemoryError("compaction_blocked")
-    return [cast(Key, tuple(item)) for item in cast(list[list[int]], value)]
-
-
-async def load_frontier(
-    connection: AsyncConnection, parts: Sequence[Key], through: int
-) -> tuple[Node, ...]:
-    built = await texts(connection, parts)
-    result: list[Node] = []
-    position = 0
-    for item in parts:
-        if item not in built:
-            raise MemoryError("compaction_blocked")
-        value = node(item, built[item])
-        if value.start != position:
-            raise MemoryError("compaction_blocked")
-        result.append(value)
-        position += value.count
-    if position != through:
-        raise MemoryError("compaction_blocked")
-    return tuple(result)
-
-
-async def clip_nodes(
-    connection: AsyncConnection, nodes: Sequence[Node], start: int, end: int
-) -> list[Node]:
-    result: list[Node] = []
-    for item in nodes:
-        right = item.start + item.count
-        if right <= start or item.start >= end:
-            continue
-        if item.start >= start and right <= end:
-            result.append(item)
-        else:
-            if item.count == 1:
-                raise MemoryError("invalid_input")
-            child_count = item.count // 2
-            child_keys = (
-                key(item.start, child_count),
-                key(item.start + child_count, child_count),
-            )
-            children = await texts(connection, child_keys)
-            if len(children) != 2:
-                raise MemoryError("unavailable")
-            result.extend(
-                await clip_nodes(
-                    connection,
-                    [node(child, children[child]) for child in child_keys],
-                    start,
-                    end,
-                )
-            )
-    return result
-
-
-def _priority(left: tuple[int, int], right: tuple[int, int]) -> int:
-    # Inclusive last-position age; exact cross-products avoid floating-point ties.
-    difference = left[0] * right[1] - right[0] * left[1]
-    return -1 if difference > 0 else 1 if difference < 0 else 0
-
-
-async def coarsen(
-    connection: AsyncConnection,
-    nodes: list[Node],
-    through: int,
-    lower: int,
-    upper: int,
-    shrinking: bool,
-    measure: Callable[[Sequence[Node]], int] | None = None,
-    *,
-    view_size: ViewSize = utf8_size,
-) -> tuple[list[Node], bool]:
-    render_size: Callable[[Sequence[Node]], int] = measure or (
-        lambda values: rendered_size(values, through, view_size)
-    )
-    size = render_size(nodes)
-    shrinking = shrinking or size > upper
-    while shrinking and size > lower:
-        if not await merge_next(connection, nodes, through):
-            return nodes, True
-        size = render_size(nodes)
-    return nodes, False
-
-
-async def merge_next(
-    connection: AsyncConnection, nodes: list[Node], through: int
-) -> bool:
-    pairs: list[tuple[int, Key, tuple[int, int]]] = []
-    for index, (left, right) in enumerate(pairwise(nodes)):
-        if (
-            left.count == right.count
-            and left.start % (2 * left.count) == 0
-            and right.start == left.start + left.count
-        ):
-            pairs.append(
-                (
-                    index,
-                    key(left.start, left.count * 2),
-                    (through - left.start - 2 * left.count + 1, left.count),
-                )
-            )
-    available = await texts(connection, [item[1] for item in pairs])
-    chosen = min(
-        (item for item in pairs if item[1] in available),
-        default=None,
-        key=cmp_to_key(lambda a, b: _priority(a[2], b[2]) or a[0] - b[0]),
-    )
-    if chosen is None:
-        return False
-    index, parent, _ = chosen
-    nodes[index : index + 2] = [node(parent, available[parent])]
-    return True
-
-
-async def advance_views(
-    connection: AsyncConnection, state: RowMapping, view_size: ViewSize
+async def _change_work(
+    connection: AsyncConnection, work_id: int, **values: object
 ) -> None:
-    through = cast(int, state["view_through"])
-    main = list(await load_frontier(connection, frontier(state["main_parts"]), through))
-    compact = list(
-        await load_frontier(connection, frontier(state["compact_parts"]), through)
-    )
-    main_shrinking = cast(bool, state["main_shrinking"])
-    compact_shrinking = cast(bool, state["compact_shrinking"])
-    total = cast(int, state["leaf_count"])
-    while through < total:
-        end = min(total, through + COMPACTION_READY_WINDOW)
-        built = await texts(
-            connection, [(0, position) for position in range(through, end)]
-        )
-        while (value := built.get((0, through))) is not None:
-            leaf = Node(start=through, count=1, text=value)
-            main.append(leaf)
-            compact.append(leaf)
-            through += 1
-            main, main_shrinking = await coarsen(
-                connection,
-                main,
-                through,
-                MAIN_LOWER_BYTES,
-                MAIN_UPPER_BYTES,
-                main_shrinking,
-                view_size=view_size,
-            )
-            compact, compact_shrinking = await coarsen(
-                connection,
-                compact,
-                through,
-                COMPACT_LOWER_BYTES,
-                COMPACT_UPPER_BYTES,
-                compact_shrinking,
-                view_size=view_size,
-            )
-        if through != end:
-            break
-    # Parent completion resumes unfinished shrink even with no new leaf.
-    main, main_shrinking = await coarsen(
-        connection,
-        main,
-        through,
-        MAIN_LOWER_BYTES,
-        MAIN_UPPER_BYTES,
-        main_shrinking,
-        view_size=view_size,
-    )
-    compact, compact_shrinking = await coarsen(
-        connection,
-        compact,
-        through,
-        COMPACT_LOWER_BYTES,
-        COMPACT_UPPER_BYTES,
-        compact_shrinking,
-        view_size=view_size,
-    )
     await connection.execute(
-        update(memory_state)
-        .where(memory_state.c.id == 1)
-        .values(
-            view_through=through,
-            main_parts=[list(key(item.start, item.count)) for item in main],
-            compact_parts=[list(key(item.start, item.count)) for item in compact],
-            main_shrinking=main_shrinking,
-            compact_shrinking=compact_shrinking,
-        )
+        update(memory_compaction_work)
+        .where(memory_compaction_work.c.id == work_id)
+        .values(**values)
     )
 
 
-async def _sources(connection: AsyncConnection, keys: Sequence[Key]) -> dict[Key, str]:
-    result: dict[Key, str] = {}
-    for window in batched(keys, COMPACTION_BATCH_SIZE):
-        leaves = [index for level, index in window if level == 0]
-        if leaves:
-            rows = (
-                (
-                    await connection.execute(
-                        select(
-                            memory_leaf.c.position,
-                            memory_leaf.c.note_id,
-                            memory_log.c.text.label("note_text"),
-                            memory_log.c.agent_submission,
-                            memory_log.c.synthesis,
-                            memory_log.c.created_at,
-                            source_record.c.id,
-                            source_record.c.native_event_id,
-                            source_record.c.part,
-                            source_record.c.part_count,
-                            source_record.c.role,
-                            source_record.c.kind,
-                            source_record.c.attributes,
-                            source_record.c.text,
-                            source_record.c.occurred_at,
-                            source_record.c.received_at,
-                            source_conversation.c.provider,
-                            source_conversation.c.machine,
-                            source_conversation.c.account,
-                            source_conversation.c.native_id,
-                        )
-                        .select_from(
-                            memory_leaf.outerjoin(
-                                memory_log, memory_log.c.id == memory_leaf.c.note_id
-                            )
-                            .outerjoin(
-                                source_record,
-                                source_record.c.id == memory_leaf.c.source_record_id,
-                            )
-                            .outerjoin(
-                                source_conversation,
-                                source_conversation.c.id
-                                == source_record.c.conversation_id,
-                            )
-                        )
-                        .where(memory_leaf.c.position.in_(leaves))
+async def _leaf_record(connection: AsyncConnection, position: int) -> RowMapping:
+    row = (
+        (
+            await connection.execute(
+                select(
+                    memory_leaf.c.note_id,
+                    memory_log.c.text.label("note_text"),
+                    memory_log.c.agent_submission,
+                    memory_log.c.synthesis,
+                    memory_log.c.created_at,
+                    source_record.c.id,
+                    source_record.c.native_event_id,
+                    source_record.c.part,
+                    source_record.c.part_count,
+                    source_record.c.role,
+                    source_record.c.kind,
+                    source_record.c.attributes,
+                    source_record.c.text,
+                    source_record.c.occurred_at,
+                    source_record.c.received_at,
+                    source_conversation.c.provider,
+                    source_conversation.c.machine,
+                    source_conversation.c.account,
+                    source_conversation.c.native_id,
+                )
+                .select_from(
+                    memory_leaf.outerjoin(
+                        memory_log, memory_log.c.id == memory_leaf.c.note_id
+                    )
+                    .outerjoin(
+                        source_record,
+                        source_record.c.id == memory_leaf.c.source_record_id,
+                    )
+                    .outerjoin(
+                        source_conversation,
+                        source_conversation.c.id == source_record.c.conversation_id,
                     )
                 )
-                .mappings()
-                .all()
+                .where(memory_leaf.c.position == position)
             )
-            if len(rows) != len(leaves):
-                raise MemoryError("not_found")
-            result.update(
-                ((0, cast(int, row["position"])), _render_leaf_source(row))
-                for row in rows
-            )
-        parents = {
-            (level, index): ((level - 1, 2 * index), (level - 1, 2 * index + 1))
-            for level, index in window
-            if level
-        }
-        children = await texts(
-            connection, [child for pair in parents.values() for child in pair]
         )
-        for parent, pair in parents.items():
-            if any(child not in children for child in pair):
-                raise MemoryError("unavailable")
-            result[parent] = "\n".join(
-                f"{item.start}+{item.count}|{item.text}"
-                for item in (node(child, children[child]) for child in pair)
-            )
-    return result
+        .mappings()
+        .one_or_none()
+    )
+    if row is None:
+        raise MemoryError("not_found")
+    return row
 
 
 def _render_leaf_source(row: RowMapping) -> str:
@@ -415,291 +279,909 @@ def _render_leaf_source(row: RowMapping) -> str:
     return header + "\n" + cast(str, row["text"])
 
 
-async def context_view(
-    connection: AsyncConnection, cutoff: int, view_size: ViewSize
-) -> tuple[Node, ...]:
-    state = (await connection.execute(select(memory_state))).mappings().one()
-    if type(cutoff) is not int or not 0 <= cutoff <= state["leaf_count"]:
-        raise MemoryError("invalid_input")
-    if cutoff > state["view_through"]:
-        raise MemoryError(
-            "compaction_blocked" if state["compaction_error"] else "unavailable"
-        )
-    full = await load_frontier(
-        connection, frontier(state["main_parts"]), state["view_through"]
+def _retained_words(record: RowMapping) -> str:
+    body = cast(
+        str, record["note_text"] if record["note_id"] is not None else record["text"]
     )
-    clipped = await clip_nodes(connection, full, 0, cutoff)
-    clipped, _ = await coarsen(
-        connection,
-        clipped,
-        cutoff,
-        MAIN_LOWER_BYTES,
-        MAIN_UPPER_BYTES,
-        False,
-        view_size=view_size,
+    # An exact copy also lets embedding reuse check the same bytes as the raw index.
+    return body if body.strip() else ""
+
+
+async def _discover_leaves(connection: AsyncConnection, cutoff: int) -> bool:
+    state = await lock_state(connection)
+    start = cast(int, state["leaf_scheduled_through"])
+    stop = min(cutoff, start + COMPACTION_READY_WINDOW)
+    if start >= stop:
+        return False
+    await connection.execute(
+        insert(memory_compaction_work),
+        [
+            {"kind": "leaf", "leaf_position": position}
+            for position in range(start, stop)
+        ],
     )
-    if rendered_size(clipped, cutoff, view_size) > MAIN_UPPER_BYTES:
-        raise MemoryError(
-            "compaction_blocked" if state["compaction_error"] else "unavailable"
-        )
-    return tuple(clipped)
+    await connection.execute(
+        update(memory_state)
+        .where(memory_state.c.id == 1)
+        .values(leaf_scheduled_through=stop)
+    )
+    return True
 
 
-class Ready:
-    """A startup reconstruction and bounded leaf window; database commits are truth."""
-
-    def __init__(self) -> None:
-        self.built: set[Key] | None = None
-        self.queue: list[tuple[int, int, Key]] = []
-        self.queued: set[Key] = set()
-        self.leaf_cursor = 0
-
-    def _push(self, item: Key) -> None:
-        assert self.built is not None
-        if item not in self.built and item not in self.queued:
-            level, index = item
-            heapq.heappush(self.queue, (index * 2**level, -(2**level), item))
-            self.queued.add(item)
-
-    def _parent(self, item: Key, total: int) -> None:
-        assert self.built is not None
-        level, index = item
-        if (level, index ^ 1) in self.built and (index // 2 + 1) * 2 ** (
-            level + 1
-        ) <= total:
-            self._push((level + 1, index // 2))
-
-    def _fill(self, total: int) -> None:
-        while (
-            sum(item[0] == 0 for item in self.queued) < COMPACTION_READY_WINDOW
-            and self.leaf_cursor < total
-        ):
-            self._push((0, self.leaf_cursor))
-            self.leaf_cursor += 1
-
-    async def next(
-        self, connection: AsyncConnection, cutoff: int | None, view_size: ViewSize
-    ) -> CompactionBatch | None:
-        state = (await connection.execute(select(memory_state))).mappings().one()
-        total = cast(int, state["leaf_count"])
-        if cutoff is not None and not 0 <= cutoff <= total:
-            raise MemoryError("invalid_input")
-        if state["compaction_error"] is not None:
-            raise MemoryError("compaction_blocked")
-        if self.built is None:
-            self.built = set(
-                (
-                    await connection.execute(
-                        select(memory_node.c.level, memory_node.c.node_index)
-                    )
+async def _advance_ready(connection: AsyncConnection, state: RowMapping) -> None:
+    start = cast(int, state["view_through"])
+    stop = cast(int, state["leaf_scheduled_through"])
+    first_gap = await connection.scalar(
+        select(memory_leaf.c.position)
+        .where(
+            memory_leaf.c.position >= start,
+            memory_leaf.c.position < stop,
+            ~exists(
+                select(memory_node.c.id).where(
+                    memory_node.c.leaf_position == memory_leaf.c.position
                 )
-                .tuples()
-                .all()
+            ),
+        )
+        .order_by(memory_leaf.c.position)
+        .limit(1)
+    )
+    through = stop if first_gap is None else int(first_gap)
+    if through > start:
+        await connection.execute(
+            update(memory_state)
+            .where(memory_state.c.id == 1)
+            .values(view_through=through)
+        )
+
+
+async def _unconsumed(connection: AsyncConnection, ids: Sequence[int]) -> bool:
+    return not bool(
+        await connection.scalar(
+            select(exists().where(memory_node_child.c.child_id.in_(ids)))
+        )
+    )
+
+
+async def _best_partner(
+    connection: AsyncConnection, anchor_id: int, cutoff: int, similarity: float
+) -> RowMapping | None:
+    anchor = memory_node.alias("anchor")
+    distance = memory_node.c.embedding.cosine_distance(anchor.c.embedding)
+    return (
+        (
+            await connection.execute(
+                select(memory_node)
+                .select_from(memory_node.join(anchor, anchor.c.id == anchor_id))
+                .where(
+                    memory_node.c.level == anchor.c.level,
+                    memory_node.c.offer_order < anchor.c.offer_order,
+                    memory_node.c.embedding_model == anchor.c.embedding_model,
+                    memory_node.c.last_position < cutoff,
+                    ~exists(
+                        select(memory_node_child.c.child_id).where(
+                            memory_node_child.c.child_id == memory_node.c.id
+                        )
+                    ),
+                    distance <= 1 - similarity,
+                )
+                .order_by(distance, memory_node.c.first_position, memory_node.c.id)
+                .limit(1)
             )
-            for item in self.built:
-                self._parent(item, total)
-        self._fill(total)
-        selected: set[Key] = set()
-        existing: set[Key] = set()
-        originals: dict[Key, str] = {}
-        tasks: list[CompactionTask] = []
-        copies: list[Node] = []
-        while self.queue:
-            eligible = [
-                value
-                for value in self.queue
-                if value[2] not in selected
-                and (cutoff is None or value[0] + -value[1] <= cutoff)
-            ]
-            if not eligible:
-                break
-            position, negative_count, item = min(eligible)
-            if item not in existing and item not in originals:
-                window = [
-                    candidate[2]
-                    for candidate in heapq.nsmallest(COMPACTION_BATCH_SIZE, eligible)
-                    if candidate[2] not in existing and candidate[2] not in originals
-                ]
-                existing.update(await texts(connection, window))
-                originals.update(
-                    await _sources(
-                        connection, [item for item in window if item not in existing]
+        )
+        .mappings()
+        .one_or_none()
+    )
+
+
+async def _merge_packet(
+    connection: AsyncConnection, row: RowMapping, cutoff: int, similarity: float
+) -> tuple[tuple[GraphNode, ...], str] | None:
+    anchor_id = cast(int, row["node_id"])
+    if not await _unconsumed(connection, (anchor_id,)):
+        return None
+    partner = await _best_partner(connection, anchor_id, cutoff, similarity)
+    if partner is None:
+        return None
+    anchor = (
+        (
+            await connection.execute(
+                select(memory_node).where(memory_node.c.id == anchor_id)
+            )
+        )
+        .mappings()
+        .one()
+    )
+    children = sorted(
+        (anchor, partner), key=lambda node: (node["first_position"], node["id"])
+    )
+    return (
+        tuple(graph_entry(node) for node in children),
+        "\n".join(
+            cast(str, node["match_text"]) for node in children if node["match_text"]
+        ),
+    )
+
+
+async def _stage_work(
+    connection: AsyncConnection,
+    row: RowMapping,
+    *,
+    cutoff: int,
+    ready: int,
+    similarity: float,
+    role_revision: str,
+    view_size: ViewSize,
+    now: datetime,
+) -> WorkTask | None:
+    id = cast(int, row["id"])
+    leaf = row["kind"] == "leaf"
+    packet = cast(dict[str, object] | None, row["packet"])
+    attempts = cast(int, row["attempts"])
+    diagnostic = cast(str | None, row["error"])
+    children: tuple[GraphNode, ...] = ()
+    if packet is not None and not leaf:
+        ids = tuple(int(value) for value in cast(list[str], packet["children"]))
+        if not await _unconsumed(connection, ids):
+            await _change_work(connection, id, packet=None, error=None, attempts=0)
+            packet = None
+            attempts = 0
+            diagnostic = None
+        else:
+            nodes = await graph_nodes(connection, ids, cutoff=cutoff, revision=max(ids))
+            if len(nodes) != 2:
+                await _change_work(connection, id, due=_lease(now))
+                return None
+            children = tuple(nodes[child] for child in ids)
+    if packet is None or packet["role_revision"] != role_revision:
+        if packet is not None:
+            attempts = 0
+            diagnostic = None
+        match_text = ""
+        if leaf:
+            position = cast(int, row["leaf_position"])
+            original = await _leaf_record(connection, position)
+            source = _render_leaf_source(original)
+            match_text = _retained_words(original)
+            context_through = min(position, ready)
+            source_through = position + 1
+        else:
+            if not children:
+                proposal = await _merge_packet(connection, row, cutoff, similarity)
+                if proposal is None:
+                    await _change_work(
+                        connection,
+                        id,
+                        state="done",
+                        claim=None,
+                        error=None,
+                        packet={
+                            "settled": True,
+                            "similarity": str(similarity),
+                            "cutoff": str(cutoff),
+                            "role_revision": role_revision,
+                        },
                     )
-                )
-            if item in existing:
-                self.queue.remove((position, negative_count, item))
-                heapq.heapify(self.queue)
-                self.queued.remove(item)
-                self.built.add(item)
-                existing.remove(item)
-                self._parent(item, total)
-                self._fill(total)
-                continue
-            count = -negative_count
-            original = originals.pop(item)
-            if len(original.encode()) <= NODE_HARD_BYTES:
-                if len(copies) == COMPACTION_READY_WINDOW:
-                    break
-                copies.append(node(item, original))
+                    return None
+                children, match_text = proposal
             else:
-                if len(tasks) == COMPACTION_BATCH_SIZE:
-                    break
-                tasks.append(
-                    CompactionTask(start=position, count=count, source=original)
+                records = (
+                    (
+                        await connection.execute(
+                            select(memory_node.c.id, memory_node.c.match_text).where(
+                                memory_node.c.id.in_(node.id for node in children)
+                            )
+                        )
+                    )
+                    .tuples()
+                    .all()
                 )
-            selected.add(item)
-        if not tasks and not copies:
+                matches = dict(records)
+                match_text = "\n".join(
+                    matches[node.id] for node in children if matches[node.id]
+                )
+            source = "\n".join(node.text for node in children)
+            source_through = max(node.last_position for node in children) + 1
+            context_through = min(source_through, ready)
+        # Fitting nodes never spend context I/O or a generative call.
+        copying = utf8_size(source) <= NODE_HARD_BYTES
+        if copying and utf8_size(match_text) > NODE_HARD_BYTES:
+            raise MemoryError("source_conflict")
+        packet = {
+            "source": source,
+            "match_text": match_text if copying else "",
+            "children": [str(node.id) for node in children],
+            "context": ""
+            if copying
+            else await compaction_context(connection, context_through, view_size),
+            "context_through": str(context_through),
+            "source_through": str(source_through),
+            "cutoff": str(cutoff),
+            "similarity": str(similarity),
+            "role_revision": role_revision,
+        }
+    claim = uuid4()
+    await _change_work(
+        connection,
+        id,
+        claim=claim,
+        due=_lease(now),
+        packet=packet,
+        attempts=attempts,
+        error=diagnostic,
+    )
+    return WorkTask(
+        id,
+        "leaf" if leaf else "merge",
+        cast(str, packet["source"]),
+        children,
+        cast(str, packet["context"]),
+        int(cast(str, packet["context_through"])),
+        _digest(packet),
+        claim,
+        attempts,
+        diagnostic,
+    )
+
+
+async def next_compaction(
+    connection: AsyncConnection,
+    cutoff: int | None = None,
+    *,
+    role_revision: str = "",
+    similarity: float = PAIR_SIMILARITY,
+    view_size: ViewSize = utf8_size,
+) -> WorkBatch | None:
+    if not connection.in_transaction() or not -1 <= similarity <= 1:
+        raise MemoryError("invalid_input")
+    state = (await connection.execute(select(memory_state))).mappings().one()
+    bound = _bound(cast(int, state["leaf_count"]), cutoff)
+    now = datetime.now(UTC)
+    work = memory_compaction_work
+    query = (
+        select(work)
+        .outerjoin(memory_node, memory_node.c.id == work.c.node_id)
+        .where(
+            work.c.kind.in_(("leaf", "pair")),
+            work.c.state == "pending",
+            work.c.due <= now,
+            _compaction_at_cutoff(bound),
+        )
+        .order_by(work.c.id)
+        .limit(COMPACTION_READY_WINDOW)
+        .with_for_update(of=work, skip_locked=True)
+    )
+    rows = (await connection.execute(query)).mappings().all()
+    if not rows:
+        if not await _discover_leaves(connection, bound):
             return None
-        context_through = min(
-            state["view_through"], min((task.start for task in tasks), default=0)
+        rows = (await connection.execute(query)).mappings().all()
+    copies: list[WorkTask] = []
+    progressed = False
+    for row in rows:
+        task = await _stage_work(
+            connection,
+            row,
+            cutoff=bound,
+            ready=min(bound, cast(int, state["view_through"])),
+            similarity=similarity,
+            role_revision=role_revision,
+            view_size=view_size,
+            now=now,
         )
-        compact = await load_frontier(
-            connection, frontier(state["compact_parts"]), state["view_through"]
+        if task is None:
+            progressed = True
+        elif utf8_size(task.source) <= NODE_HARD_BYTES:
+            copies.append(task)
+        else:
+            return WorkBatch((task,), tuple(copies), progressed)
+    return WorkBatch((), tuple(copies), progressed) if copies or progressed else None
+
+
+async def _store_node(
+    connection: AsyncConnection,
+    *,
+    level: int,
+    position: int | None,
+    first: int,
+    last: int,
+    text: str,
+    match_text: str,
+    children: tuple[int, ...],
+) -> GraphNode:
+    row = (
+        (
+            await connection.execute(
+                insert(memory_node)
+                .values(
+                    level=level,
+                    leaf_position=position,
+                    first_position=first,
+                    last_position=last,
+                    text=text,
+                    match_text=match_text,
+                )
+                .returning(memory_node)
+            )
         )
-        prefix = await clip_nodes(connection, compact, 0, context_through)
-        fitting: list[Node] = []
-        actual = 0
-        for item in prefix:
-            if (
-                rendered_size([*fitting, item], item.start + item.count, view_size)
-                > COMPACT_UPPER_BYTES
-            ):
-                break
-            fitting.append(item)
-            actual = item.start + item.count
-        return CompactionBatch(
-            tasks=tuple(tasks),
-            copies=tuple(copies),
-            context=render(fitting, actual, generation=ARCHIVE_GENERATION),
-            context_through=actual,
+        .mappings()
+        .one()
+    )
+    node = graph_entry(row)
+    if children:
+        await connection.execute(
+            insert(memory_node_child),
+            [
+                {"child_id": child, "parent_id": node.id, "side": side}
+                for side, child in enumerate(children)
+            ],
         )
+    await connection.execute(
+        insert(memory_compaction_work).values(
+            kind="embedding" if match_text else "pair",
+            node_id=node.id,
+            state="pending" if match_text else "done",
+        )
+    )
+    return node
 
 
 async def complete_compaction(
-    connection: AsyncConnection,
-    batch: CompactionBatch,
-    results: Sequence[Node],
-    view_size: ViewSize,
-) -> tuple[Node, ...]:
-    lock_started = perf_counter()
+    connection: AsyncConnection, batch: WorkBatch, results: Mapping[int, str]
+) -> tuple[GraphNode, ...]:
+    expected = {task.work_id for task in batch.tasks}
+    tasks = (*batch.copies, *batch.tasks)
+    if set(results) != expected or len({task.work_id for task in tasks}) != len(tasks):
+        raise MemoryError("invalid_input")
+    # Read/lock work before taking the admission lock. Preparation takes a
+    # work lock but ordinarily does not lock archive state.
+    rows = {
+        task.work_id: await _work_row(connection, task.work_id)
+        for task in sorted(tasks, key=lambda task: task.work_id)
+    }
     state = await lock_state(connection)
-    LOGGER.info(
-        "memory compaction state lock acquired: elapsed_ms=%.3f",
-        (perf_counter() - lock_started) * 1000,
-    )
-    expected = {key(task.start, task.count): task for task in batch.tasks}
-    returned = {key(result.start, result.count): result for result in results}
-    if (
-        (not batch.tasks and not batch.copies)
-        or len(expected) != len(batch.tasks)
-        or len(returned) != len(results)
-        or expected.keys() != returned.keys()
-    ):
-        raise MemoryError("invalid_input")
-    accepted: dict[Key, Node] = {}
-    for copied in batch.copies:
-        coordinates = key(copied.start, copied.count)
-        if (
-            coordinates in accepted
-            or coordinates in expected
-            or copied.start + copied.count > state["leaf_count"]
-        ):
+    accepted: list[GraphNode] = []
+    leaves = False
+    for task in tasks:
+        row = rows[task.work_id]
+        packet = cast(dict[str, object] | None, row["packet"])
+        if packet is None or _digest(packet) != task.input_digest:
+            continue
+        if row["state"] == "done":
+            if row["result_node_id"] is not None:
+                prior = await graph_node(
+                    connection,
+                    cast(int, row["result_node_id"]),
+                    cutoff=cast(int, state["leaf_count"]),
+                    revision=cast(int, row["result_node_id"]),
+                )
+                if prior is None:
+                    raise MemoryError("source_conflict")
+                accepted.append(prior)
+            continue
+        if row["state"] != "pending" or row["claim"] != task.claim:
+            continue
+        copied = task.work_id not in expected
+        source = cast(str, packet["source"])
+        if copied != (utf8_size(source) <= NODE_HARD_BYTES):
             raise MemoryError("invalid_input")
-        accepted[coordinates] = copied
-    if any(task.start + task.count > state["leaf_count"] for task in expected.values()):
-        raise MemoryError("invalid_input")
-    originals = await _sources(connection, [*accepted, *expected])
-    for coordinates, copied in accepted.items():
-        if copied.text != originals[coordinates]:
-            raise MemoryError("source_conflict")
-        bounded_text(copied.text, NODE_HARD_BYTES)
-    for coordinates, task in expected.items():
-        original = originals[coordinates]
-        if original != task.source or len(original.encode()) <= NODE_HARD_BYTES:
-            raise MemoryError("source_conflict")
-        result = returned[coordinates]
-        accepted[coordinates] = Node(
-            start=result.start,
-            count=result.count,
-            text=bounded_text(result.text.strip(), NODE_HARD_BYTES),
+        candidate = source if copied else results[task.work_id].strip()
+        text = bounded_text(candidate, NODE_HARD_BYTES)
+        ids = tuple(int(value) for value in cast(list[str], packet["children"]))
+        position = cast(int | None, row["leaf_position"])
+        if position is not None:
+            level = 0
+            first = last = position
+            leaves = True
+        else:
+            if len(ids) != 2 or not await _unconsumed(connection, ids):
+                # A competitor may have consumed either child. Keep the still
+                # unconsumed anchor eligible for a new proposal.
+                await _change_work(
+                    connection,
+                    task.work_id,
+                    packet=None,
+                    claim=None,
+                    attempts=0,
+                    error=None,
+                    due=datetime.now(UTC),
+                )
+                continue
+            children = await graph_nodes(
+                connection,
+                ids,
+                cutoff=int(cast(str, packet["cutoff"])),
+                revision=max(ids),
+            )
+            if len(children) != 2 or children[ids[0]].level != children[ids[1]].level:
+                raise MemoryError("source_conflict")
+            level = children[ids[0]].level + 1
+            first = min(node.first_position for node in children.values())
+            last = max(node.last_position for node in children.values())
+        node = await _store_node(
+            connection,
+            level=level,
+            position=position,
+            first=first,
+            last=last,
+            text=text,
+            match_text=cast(str, packet["match_text"]) if copied else text,
+            children=ids,
         )
-    existing = await texts(connection, tuple(accepted))
-    if any(existing[item] != accepted[item].text for item in existing):
-        raise MemoryError("source_conflict")
-    values = [
-        {"level": item[0], "node_index": item[1], "text": value.text}
-        for item, value in accepted.items()
-        if item not in existing
-    ]
-    if values:
-        await connection.execute(insert(memory_node), values)
-    await advance_views(connection, state, view_size)
-    return tuple(sorted(accepted.values(), key=lambda item: (item.start, -item.count)))
+        await _change_work(
+            connection,
+            task.work_id,
+            state="done",
+            claim=None,
+            error=None,
+            result_node_id=node.id,
+        )
+        accepted.append(node)
+    if leaves:
+        await _advance_ready(connection, state)
+    return tuple(accepted)
+
+
+async def _defer_work(
+    connection: AsyncConnection,
+    *,
+    row: RowMapping,
+    claim: UUID,
+    digest: str,
+    code: str,
+    defer_seconds: float,
+    charge: bool,
+    permanent: bool,
+) -> bool:
+    packet = cast(dict[str, object] | None, row["packet"])
+    if (
+        row["state"] != "pending"
+        or row["claim"] != claim
+        or packet is None
+        or _digest(packet) != digest
+    ):
+        return False
+    if not 0 <= defer_seconds <= 86400:
+        raise MemoryError("invalid_input")
+    attempts = cast(int, row["attempts"]) + int(charge)
+    await _change_work(
+        connection,
+        cast(int, row["id"]),
+        state="failed" if permanent or attempts >= COMPACTION_CALLS else "pending",
+        attempts=attempts,
+        error=bounded_text(code, 240),
+        due=datetime.now(UTC) + timedelta(seconds=defer_seconds),
+        claim=None,
+    )
+    return True
+
+
+async def record_compaction_failure(
+    connection: AsyncConnection,
+    task: WorkTask,
+    code: str,
+    *,
+    defer_seconds: float = COMPACTION_RETRY_SECONDS,
+    charge: bool = True,
+    permanent: bool = False,
+) -> bool:
+    return await _defer_work(
+        connection,
+        row=await _work_row(connection, task.work_id),
+        claim=task.claim,
+        digest=task.input_digest,
+        code=code,
+        defer_seconds=defer_seconds,
+        charge=charge,
+        permanent=permanent,
+    )
 
 
 async def park_compaction(
-    connection: AsyncConnection, task: CompactionTask, code: str
+    connection: AsyncConnection, task: WorkTask, code: str
 ) -> None:
-    if code not in {"invalid_completion", "candidate_too_large", "inference_failed"}:
-        raise MemoryError("invalid_input")
-    await lock_state(connection)
-    await connection.execute(
+    await record_compaction_failure(connection, task, code, permanent=True)
+
+
+async def retry_compression(connection: AsyncConnection, work_id: int) -> bool:
+    row = await _work_row(connection, work_id)
+    if row["state"] != "failed":
+        return False
+    packet = cast(dict[str, object] | None, row["packet"])
+    if row["kind"] == "pair" and packet is not None:
+        children = tuple(int(value) for value in cast(list[str], packet["children"]))
+        if not await _unconsumed(connection, children):
+            packet = None
+    await _change_work(
+        connection,
+        work_id,
+        state="pending",
+        packet=packet,
+        attempts=0,
+        error=None,
+        claim=None,
+        due=datetime.now(UTC),
+    )
+    return True
+
+
+async def _offer_node(
+    connection: AsyncConnection,
+    work_id: int,
+    node_id: int,
+    model: str,
+    vector: list[float],
+) -> None:
+    # Offer count is advanced inside the same state-locked transaction as the
+    # vector, readiness, and pairing job. Completion order is readiness order.
+    order = await connection.scalar(
         update(memory_state)
         .where(memory_state.c.id == 1)
-        .values(
-            compaction_error={"start": task.start, "count": task.count, "code": code}
-        )
+        .values(offer_count=memory_state.c.offer_count + 1)
+        .returning(memory_state.c.offer_count)
     )
-
-
-async def retry_compression(connection: AsyncConnection) -> None:
-    await lock_state(connection)
+    if order is None:
+        raise MemoryError("source_conflict")
+    changed = await connection.execute(
+        update(memory_node)
+        .where(memory_node.c.id == node_id, memory_node.c.offer_order.is_(None))
+        .values(offer_order=order, embedding_model=model, embedding=vector)
+    )
+    if changed.rowcount != 1:
+        raise MemoryError("source_conflict")
     await connection.execute(
-        update(memory_state).where(memory_state.c.id == 1).values(compaction_error=None)
+        insert(memory_compaction_work).values(kind="pair", node_id=node_id)
+    )
+    await _change_work(
+        connection,
+        work_id,
+        state="done",
+        claim=None,
+        error=None,
+        result_node_id=node_id,
     )
 
 
-async def rebuild(
+async def next_node_embeddings(
     connection: AsyncConnection,
-    start: int | None,
-    count: int | None,
-    view_size: ViewSize,
-) -> None:
-    state = await lock_state(connection)
-    if (start is None) != (count is None):
+    limit: int = EMBEDDING_BATCH_SIZE,
+    cutoff: int | None = None,
+    *,
+    model: str,
+    reusable_model: str | None = None,
+) -> NodeEmbeddingBatch:
+    if (
+        not connection.in_transaction()
+        or not 1 <= limit <= EMBEDDING_BATCH_SIZE
+        or not model
+    ):
         raise MemoryError("invalid_input")
-    if start is None:
-        await connection.execute(delete(memory_node))
-        for table in (memory_log, memory_summary, source_record):
-            await connection.execute(update(table).values(embedding=None))
-            await connection.execute(text(f"REINDEX TABLE {table.name}"))
-    else:
-        assert count is not None
-        coordinates = key(start, count)
-        if start + count > state["leaf_count"]:
-            raise MemoryError("invalid_input")
-        ancestors: list[Key] = []
-        level, index = coordinates
-        while (index + 1) * 2**level <= state["leaf_count"]:
-            ancestors.append((level, index))
-            index //= 2
-            level += 1
-        await connection.execute(
-            delete(memory_node).where(
-                tuple_(memory_node.c.level, memory_node.c.node_index).in_(ancestors)
+    state = (await connection.execute(select(memory_state))).mappings().one()
+    bound = _bound(cast(int, state["leaf_count"]), cutoff)
+    now = datetime.now(UTC)
+    work = memory_compaction_work
+    rows = (
+        (
+            await connection.execute(
+                select(
+                    work,
+                    memory_node.c.match_text,
+                    memory_node.c.leaf_position.label("origin"),
+                )
+                .join(memory_node, memory_node.c.id == work.c.node_id)
+                .where(
+                    work.c.kind == "embedding",
+                    work.c.state == "pending",
+                    work.c.due <= now,
+                    memory_node.c.last_position < bound,
+                )
+                .order_by(work.c.id)
+                .limit(limit)
+                .with_for_update(of=work, skip_locked=True)
             )
         )
+        .mappings()
+        .all()
+    )
+    tasks: list[NodeEmbeddingTask] = []
+    reused = 0
+    for row in rows:
+        work_id = cast(int, row["id"])
+        node_id = cast(int, row["node_id"])
+        text = cast(str, row["match_text"])
+        packet = {"model": model, "text": text, "node": str(node_id)}
+        previous = cast(dict[str, object] | None, row["packet"])
+        claim = uuid4()
+        attempts = cast(int, row["attempts"]) if previous == packet else 0
+        await _change_work(
+            connection,
+            work_id,
+            packet=packet,
+            claim=claim,
+            due=_lease(now),
+            attempts=attempts,
+            error=row["error"] if previous == packet else None,
+        )
+        if reusable_model == model and row["origin"] is not None:
+            raw = (
+                (
+                    await connection.execute(
+                        select(source_record.c.embedding, memory_log.c.embedding)
+                        .select_from(
+                            memory_leaf.outerjoin(
+                                source_record,
+                                source_record.c.id == memory_leaf.c.source_record_id,
+                            ).outerjoin(
+                                memory_log, memory_log.c.id == memory_leaf.c.note_id
+                            )
+                        )
+                        .where(
+                            memory_leaf.c.position == row["origin"],
+                            or_(
+                                source_record.c.text == text, memory_log.c.text == text
+                            ),
+                        )
+                    )
+                )
+                .tuples()
+                .one_or_none()
+            )
+            if raw is not None:
+                value = raw[0] if raw[0] is not None else raw[1]
+                if value is not None:
+                    await _offer_node(
+                        connection,
+                        work_id,
+                        node_id,
+                        model,
+                        validate_embedding(cast(Sequence[float], value)),
+                    )
+                    reused += 1
+                    continue
+        tasks.append(
+            NodeEmbeddingTask(
+                work_id, node_id, text, model, _digest(packet), claim, attempts
+            )
+        )
+    return NodeEmbeddingBatch(tuple(tasks), reused)
+
+
+async def complete_node_embeddings(
+    connection: AsyncConnection,
+    tasks: Sequence[NodeEmbeddingTask],
+    vectors: Sequence[Sequence[float]],
+) -> int:
+    if len(tasks) != len(vectors) or len({task.work_id for task in tasks}) != len(
+        tasks
+    ):
+        raise MemoryError("invalid_input")
+    rows = {
+        task.work_id: await _work_row(connection, task.work_id)
+        for task in sorted(tasks, key=lambda task: task.work_id)
+    }
+    count = 0
+    for task, embedding in zip(tasks, vectors, strict=True):
+        row = rows[task.work_id]
+        packet = cast(dict[str, object] | None, row["packet"])
+        if (
+            row["kind"] != "embedding"
+            or row["state"] != "pending"
+            or row["claim"] != task.claim
+            or packet is None
+            or _digest(packet) != task.input_digest
+        ):
+            continue
+        await _offer_node(
+            connection,
+            task.work_id,
+            int(cast(str, packet["node"])),
+            cast(str, packet["model"]),
+            validate_embedding(embedding),
+        )
+        count += 1
+    return count
+
+
+async def defer_node_embeddings(
+    connection: AsyncConnection,
+    tasks: Sequence[NodeEmbeddingTask],
+    code: str,
+    *,
+    defer_seconds: float = COMPACTION_RETRY_SECONDS,
+    charge: bool = True,
+    permanent: bool = False,
+) -> int:
+    count = 0
+    for task in sorted(tasks, key=lambda task: task.work_id):
+        count += await _defer_work(
+            connection,
+            row=await _work_row(connection, task.work_id),
+            claim=task.claim,
+            digest=task.input_digest,
+            code=code,
+            defer_seconds=defer_seconds,
+            charge=charge,
+            permanent=permanent,
+        )
+    return count
+
+
+async def compaction_due(
+    connection: AsyncConnection, cutoff: int | None = None
+) -> datetime | None:
+    state = (await connection.execute(select(memory_state))).mappings().one()
+    bound = _bound(cast(int, state["leaf_count"]), cutoff)
+    if bound > state["leaf_scheduled_through"]:
+        return datetime.now(UTC)
+    work = memory_compaction_work
+    return cast(
+        datetime | None,
+        await connection.scalar(
+            select(func.min(work.c.due))
+            .outerjoin(memory_node, memory_node.c.id == work.c.node_id)
+            .where(
+                work.c.kind != "embedding",
+                work.c.state == "pending",
+                _compaction_at_cutoff(bound),
+            )
+        ),
+    )
+
+
+async def compaction_status(connection: AsyncConnection, cutoff: int | None = None):
+    state = (await connection.execute(select(memory_state))).mappings().one()
+    bound = _bound(cast(int, state["leaf_count"]), cutoff)
+    work = memory_compaction_work
+    grouped = (
+        await connection.execute(
+            select(work.c.kind, work.c.state, func.count())
+            .outerjoin(memory_node, memory_node.c.id == work.c.node_id)
+            .where(_work_at_cutoff(bound))
+            .group_by(work.c.kind, work.c.state)
+        )
+    ).tuples()
+    counts = {
+        kind: {"pending": 0, "failed": 0, "done": 0}
+        for kind in ("leaf", "embedding", "pair")
+    }
+    for kind, status, count in grouped:
+        counts[kind][status] = int(count)
+    failed = (
+        (
+            await connection.execute(
+                select(
+                    work.c.id,
+                    work.c.kind,
+                    work.c.leaf_position,
+                    work.c.node_id,
+                    work.c.attempts,
+                    work.c.error,
+                )
+                .outerjoin(memory_node, memory_node.c.id == work.c.node_id)
+                .where(work.c.state == "failed", _work_at_cutoff(bound))
+                .order_by(work.c.id)
+                .limit(32)
+            )
+        )
+        .mappings()
+        .all()
+    )
+    due = await compaction_due(connection, bound)
+    return {
+        "through": min(bound, cast(int, state["view_through"])),
+        "admitted_through": bound,
+        "work": counts,
+        "failed_jobs": [dict(row) for row in failed],
+        "next_compaction_at": due.isoformat() if due is not None else None,
+    }
+
+
+async def verify_pairing(connection: AsyncConnection, cutoff: int) -> dict[str, int]:
+    state = (await connection.execute(select(memory_state))).mappings().one()
+    bound = _bound(cast(int, state["leaf_count"]), cutoff)
+    if bound > state["view_through"]:
+        raise MemoryError("compaction_blocked")
+    node = memory_node
+    edge = memory_node_child
+    work = memory_compaction_work
+    awaiting = await connection.scalar(
+        select(
+            exists(
+                select(work.c.id)
+                .outerjoin(node, node.c.id == work.c.node_id)
+                .where(_work_at_cutoff(bound), work.c.state != "done")
+            )
+        )
+    )
+    if awaiting:
+        raise MemoryError("compaction_blocked")
+    exact = int(
+        await connection.scalar(
+            select(func.count()).select_from(node).where(node.c.leaf_position < bound)
+        )
+        or 0
+    )
+    if exact != bound:
+        raise MemoryError("source_conflict")
+    child = node.alias("child")
+    child_a = edge.alias("child_a")
+    child_b = edge.alias("child_b")
+    left = child.alias("left_node")
+    right = child.alias("right_node")
+    invalid = await connection.scalar(
+        select(
+            exists(
+                select(node.c.id)
+                .outerjoin(
+                    child_a, and_(child_a.c.parent_id == node.c.id, child_a.c.side == 0)
+                )
+                .outerjoin(
+                    child_b, and_(child_b.c.parent_id == node.c.id, child_b.c.side == 1)
+                )
+                .outerjoin(left, left.c.id == child_a.c.child_id)
+                .outerjoin(right, right.c.id == child_b.c.child_id)
+                .where(
+                    node.c.last_position < bound,
+                    or_(
+                        and_(
+                            node.c.level == 0,
+                            or_(left.c.id.is_not(None), right.c.id.is_not(None)),
+                        ),
+                        and_(
+                            node.c.level > 0,
+                            or_(
+                                left.c.id.is_(None),
+                                right.c.id.is_(None),
+                                left.c.level != node.c.level - 1,
+                                right.c.level != node.c.level - 1,
+                                node.c.first_position
+                                != func.least(
+                                    left.c.first_position, right.c.first_position
+                                ),
+                                node.c.last_position
+                                != func.greatest(
+                                    left.c.last_position, right.c.last_position
+                                ),
+                                left.c.first_position > right.c.first_position,
+                            ),
+                        ),
+                        ~exists(
+                            select(work.c.id).where(
+                                work.c.kind == "pair",
+                                work.c.node_id == node.c.id,
+                                work.c.state == "done",
+                            )
+                        ),
+                        and_(node.c.match_text != "", node.c.offer_order.is_(None)),
+                    ),
+                )
+            )
+        )
+    )
+    if invalid:
+        raise MemoryError("source_conflict")
+    parents = int(
+        await connection.scalar(
+            select(func.count())
+            .select_from(node)
+            .where(node.c.last_position < bound, node.c.level > 0)
+        )
+        or 0
+    )
+    return {
+        "cutoff": bound,
+        "leaves": exact,
+        "parents": parents,
+        "roots": exact - parents,
+    }
+
+
+async def rebuild(connection: AsyncConnection) -> None:
+    await lock_state(connection)
+    await connection.execute(delete(memory_compaction_work))
+    await connection.execute(delete(memory_node_child))
+    await connection.execute(delete(memory_node))
     await connection.execute(
         update(memory_state)
         .where(memory_state.c.id == 1)
-        .values(
-            view_through=0,
-            main_parts=[],
-            compact_parts=[],
-            main_shrinking=False,
-            compact_shrinking=False,
-            compaction_error=None,
-        )
+        .values(view_through=0, leaf_scheduled_through=0, offer_count=0)
     )
-    refreshed = (await connection.execute(select(memory_state))).mappings().one()
-    await advance_views(connection, refreshed, view_size)

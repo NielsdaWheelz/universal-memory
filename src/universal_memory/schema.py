@@ -11,6 +11,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
+    Identity,
     Index,
     Integer,
     MetaData,
@@ -250,13 +251,77 @@ memory_leaf = Table(
 memory_node = Table(
     "memory_node",
     metadata,
-    Column("level", Integer, primary_key=True),
-    Column("node_index", BigInteger, primary_key=True),
+    Column("id", BigInteger, Identity(), primary_key=True),
+    Column("level", Integer, nullable=False),
+    Column(
+        "leaf_position", BigInteger, ForeignKey("memory_leaf.position"), unique=True
+    ),
+    Column("first_position", BigInteger, nullable=False),
+    Column("last_position", BigInteger, nullable=False),
     Column("text", Text, nullable=False),
-    CheckConstraint("level BETWEEN 0 AND 62 AND node_index >= 0", name="geometry"),
+    Column("match_text", Text, nullable=False),
+    Column("embedding", vector),
+    Column("embedding_model", Text),
+    Column("offer_order", BigInteger, unique=True),
     CheckConstraint(
-        f"length(btrim(text)) > 0 AND octet_length(text) <= {NODE_HARD_BYTES}",
+        "level BETWEEN 0 AND 62 AND first_position >= 0 "
+        "AND first_position <= last_position "
+        "AND ((level = 0 AND leaf_position IS NOT NULL "
+        "AND leaf_position = first_position AND leaf_position = last_position) "
+        "OR (level > 0 AND leaf_position IS NULL))",
+        name="shape",
+    ),
+    CheckConstraint(
+        f"length(btrim(text)) > 0 AND octet_length(text) <= {NODE_HARD_BYTES} "
+        f"AND octet_length(match_text) <= {NODE_HARD_BYTES}",
         name="text",
+    ),
+    CheckConstraint(
+        "(embedding IS NULL AND embedding_model IS NULL AND offer_order IS NULL) OR "
+        "(embedding IS NOT NULL AND embedding_model IS NOT NULL "
+        "AND offer_order IS NOT NULL AND offer_order > 0)",
+        name="offer",
+    ),
+)
+memory_node_child = Table(
+    "memory_node_child",
+    metadata,
+    Column("child_id", BigInteger, ForeignKey("memory_node.id"), primary_key=True),
+    Column("parent_id", BigInteger, ForeignKey("memory_node.id"), nullable=False),
+    Column("side", Integer, nullable=False),
+    UniqueConstraint("parent_id", "side"),
+    CheckConstraint("side IN (0, 1) AND child_id < parent_id", name="order"),
+)
+memory_compaction_work = Table(
+    "memory_compaction_work",
+    metadata,
+    Column("id", BigInteger, Identity(), primary_key=True),
+    Column("kind", Text, nullable=False),
+    Column(
+        "leaf_position", BigInteger, ForeignKey("memory_leaf.position"), unique=True
+    ),
+    Column("node_id", BigInteger, ForeignKey("memory_node.id")),
+    Column("state", Text, nullable=False, server_default=text("'pending'")),
+    Column("attempts", Integer, nullable=False, server_default=text("0")),
+    Column("error", Text),
+    Column(
+        "due",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("CURRENT_TIMESTAMP"),
+    ),
+    Column("claim", UUID(as_uuid=True)),
+    Column("packet", JSONB(none_as_null=True)),
+    Column("result_node_id", BigInteger, ForeignKey("memory_node.id")),
+    UniqueConstraint("kind", "node_id"),
+    CheckConstraint(
+        "(kind = 'leaf' AND leaf_position IS NOT NULL AND node_id IS NULL) OR "
+        "(kind IN ('embedding', 'pair') AND leaf_position IS NULL "
+        "AND node_id IS NOT NULL)",
+        name="target",
+    ),
+    CheckConstraint(
+        "state IN ('pending', 'done', 'failed') AND attempts >= 0", name="state"
     ),
 )
 memory_state = Table(
@@ -265,22 +330,18 @@ memory_state = Table(
     Column("id", Integer, primary_key=True),
     Column("leaf_count", BigInteger, nullable=False, server_default=text("0")),
     Column("view_through", BigInteger, nullable=False, server_default=text("0")),
-    Column("main_parts", JSONB, nullable=False, server_default=text("'[]'::jsonb")),
-    Column("compact_parts", JSONB, nullable=False, server_default=text("'[]'::jsonb")),
-    Column("main_shrinking", Boolean, nullable=False, server_default=text("false")),
-    Column("compact_shrinking", Boolean, nullable=False, server_default=text("false")),
-    Column("compaction_error", JSONB),
+    Column(
+        "leaf_scheduled_through", BigInteger, nullable=False, server_default=text("0")
+    ),
+    Column("offer_count", BigInteger, nullable=False, server_default=text("0")),
     Column("dream_through", BigInteger, nullable=False, server_default=text("0")),
     Column("last_nightly_attempt_at", DateTime(timezone=True)),
     CheckConstraint("id = 1", name="singleton"),
     CheckConstraint(
-        "0 <= view_through AND view_through <= leaf_count AND "
+        "0 <= view_through AND view_through <= leaf_scheduled_through AND "
+        "leaf_scheduled_through <= leaf_count AND offer_count >= 0 AND "
         "0 <= dream_through AND dream_through <= leaf_count",
         name="progress",
-    ),
-    CheckConstraint(
-        "jsonb_typeof(main_parts) = 'array' AND jsonb_typeof(compact_parts) = 'array'",
-        name="frontiers",
     ),
 )
 memory_retired_source_record = Table(
@@ -304,6 +365,8 @@ MEMORY_TABLES = (
     source_record,
     memory_leaf,
     memory_node,
+    memory_node_child,
+    memory_compaction_work,
     memory_state,
     memory_retired_source_record,
 )
@@ -336,6 +399,14 @@ for table in (memory_log, memory_summary, source_record):
             _table=table,
         )
 Index("ix_memory_leaf_source", memory_leaf.c.source_record_id)
+Index("ix_memory_node_level_offer", memory_node.c.level, memory_node.c.offer_order)
+Index(
+    "ix_memory_compaction_work_due",
+    memory_compaction_work.c.kind,
+    memory_compaction_work.c.due,
+    memory_compaction_work.c.id,
+    postgresql_where=memory_compaction_work.c.state == "pending",
+)
 
 
 SOURCE_GUARD = """
