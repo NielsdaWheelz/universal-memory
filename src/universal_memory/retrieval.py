@@ -33,7 +33,6 @@ from .policy import (
     NOTICE,
     OPEN_IDENTITIES,
     OPEN_NOTICE,
-    POSITION_NOTICE,
     PREVIEW_BYTES,
     RECENT_EXCHANGES,
     RESULT_BYTES,
@@ -828,7 +827,7 @@ def open_page(
 
 def leaf_zoom(original: Record) -> ZoomResult:
     return ZoomResult(
-        notice=POSITION_NOTICE,
+        notice=OPEN_NOTICE,
         record=original,
         full_event=original.event_reference,
     )

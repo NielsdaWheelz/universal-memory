@@ -14,9 +14,9 @@ from universal_memory import (
     DreamResult,
     Event,
     Lane,
+    LeafRef,
     MemoryError,
     MemoryStore,
-    Node,
     OpenInput,
     Record,
     SearchInput,
@@ -78,31 +78,18 @@ class Completion(unittest.IsolatedAsyncioTestCase):
             if task is None:
                 break
             async with self.engine.begin() as connection:
-                changed = task.model_copy(
-                    update={
-                        "copies": (
-                            task.copies[0].model_copy(update={"text": "\x00"}),
-                            *task.copies[1:],
+                if task.copies:
+                    with self.assertRaisesRegex(MemoryError, "^invalid_input$"):
+                        await self.store.complete_compaction(
+                            connection, task, {task.copies[0].work_id: "\x00"}
                         )
-                    }
-                )
-                with self.assertRaises(MemoryError) as failure:
-                    await self.store.complete_compaction(connection, changed, ())
-                self.assertEqual(failure.exception.code, "source_conflict")
                 await self.store.complete_compaction(
                     connection,
                     task,
-                    tuple(
-                        Node(
-                            start=item.start,
-                            count=item.count,
-                            text="attributed summary",
-                        )
-                        for item in task.tasks
-                    ),
+                    {item.work_id: "attributed summary" for item in task.tasks},
                 )
         view = await self.store.main_view(1)
-        self.assertEqual((view[0].start, view[0].count), (0, 1))
+        self.assertEqual((view[0].reference, view[0].count), (LeafRef(position=0), 1))
         seed = await self.store.dream_input(cutoff=1)
         result = DreamResult(
             notes=(
@@ -229,14 +216,10 @@ class Completion(unittest.IsolatedAsyncioTestCase):
                 await self.store.complete_compaction(
                     connection,
                     batch,
-                    tuple(
-                        Node(
-                            start=task.start,
-                            count=task.count,
-                            text="project discussion and output",
-                        )
+                    {
+                        task.work_id: "project discussion and output"
                         for task in batch.tasks
-                    ),
+                    },
                 )
 
         view = await self.store.view()
@@ -244,10 +227,10 @@ class Completion(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(view.through, view.admitted_through)
         self.assertNotIn("cobalt", " ".join(node.text for node in view.nodes))
         # The supplied view routes to a source part, not a complete native event.
-        node = next(node for node in view.nodes if node.start == 1)
-        zoomed = await self.store.zoom(
-            node.start, node.count, generation=view.generation
+        node = next(
+            node for node in view.nodes if node.reference == LeafRef(position=1)
         )
+        zoomed = await self.store.zoom(node.reference)
         assert zoomed.record is not None and zoomed.full_event is not None
         self.assertEqual(zoomed.record.native_event_id, "tool")
         self.assertNotEqual(zoomed.record.text, tool.text)
@@ -307,9 +290,7 @@ class Completion(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(late_date.occurred_at, now - timedelta(days=7))
         assert original.provenance.received_at is not None
         self.assertGreaterEqual(late_date.received_at, original.provenance.received_at)
-        late_zoom = await self.store.zoom(
-            view.through - 1, 1, generation=ARCHIVE_GENERATION
-        )
+        late_zoom = await self.store.zoom(LeafRef(position=view.through - 1))
         assert late_zoom.record is not None
         self.assertEqual(late_zoom.record.text, old_decision.text)
         self.assertEqual(late_zoom.record.provenance.machine, "desktop")

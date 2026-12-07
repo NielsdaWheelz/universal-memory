@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-from bisect import bisect_left
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import cast
@@ -12,6 +11,7 @@ from pydantic import JsonValue
 from sqlalchemy import func, insert, literal, select, union_all, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from . import tree
 from .archive import lock_state
 from .policy import (
     ARCHIVE_GENERATION,
@@ -31,19 +31,11 @@ from .schema import (
     memory_state,
     source_record,
 )
-from .tree import (
-    ViewSize,
-    clip_nodes,
-    coarsen,
-    frontier,
-    key,
-    load_frontier,
-    node,
-    render_dream_view,
-    texts,
-)
+from .tree import ViewSize
 from .types import (
+    ArchiveGeneration,
     DreamInput,
+    DreamReference,
     DreamResult,
     Node,
     NoteReceipt,
@@ -53,33 +45,18 @@ from .types import (
 )
 
 
-async def _eligible(
-    connection: AsyncConnection, nodes: Sequence[Node], syntheses: Sequence[int]
-) -> list[Node]:
-    result: list[Node] = []
-    for item in nodes:
-        index = bisect_left(syntheses, item.start)
-        if index == len(syntheses) or syntheses[index] >= item.start + item.count:
-            result.append(item)
-        elif item.count > 1:
-            half = item.count // 2
-            keys = (key(item.start, half), key(item.start + half, half))
-            children = await texts(connection, keys)
-            if len(children) != 2:
-                raise MemoryError("unavailable")
-            result.extend(
-                await _eligible(
-                    connection,
-                    [node(child, children[child]) for child in keys],
-                    syntheses,
-                )
-            )
-    return result
+def render_lines(nodes: Sequence[Node]) -> str:
+    return "\n".join(
+        f"{line.node.model_dump_json()}|{prompt_json_text(line.text)}" for line in nodes
+    )
 
 
-def _seed_size(nodes: Sequence[Node], start: int, end: int, view_size: ViewSize) -> int:
-    return view_size(
-        render_dream_view(nodes, start, end, generation=ARCHIVE_GENERATION)
+def render_dream_view(
+    nodes: Sequence[Node], start: int, end: int, *, generation: ArchiveGeneration = 2
+) -> str:
+    return (
+        f"new historical evidence\n{render_lines(nodes)}\n"
+        f"eligible ledger interval [{start},{end}), generation={generation}"
     )
 
 
@@ -101,45 +78,24 @@ async def dream_input(
             sample=(),
             references=(),
         )
-    full = await load_frontier(
-        connection, frontier(state["main_parts"]), state["view_through"]
-    )
-    interval = await clip_nodes(connection, full, start, end)
-    syntheses = (
-        (
-            await connection.execute(
-                select(memory_leaf.c.position)
-                .join(memory_log, memory_leaf.c.note_id == memory_log.c.id)
-                .where(
-                    memory_leaf.c.position >= start,
-                    memory_leaf.c.position < end,
-                    memory_log.c.synthesis.is_not(None),
-                )
-                .order_by(memory_leaf.c.position)
-            )
+    revision = await tree.graph_revision(connection)
+    # A nonadjacent pair may straddle either boundary. Reproject the whole
+    # shortened interval so its checkpoint can never skip an original.
+    while True:
+        rows = await tree.graph_frontier(
+            connection,
+            start=start,
+            cutoff=end,
+            revision=revision,
+            exclude_syntheses=True,
         )
-        .scalars()
-        .all()
-    )
-    eligible = await _eligible(connection, interval, syntheses)
-    eligible, _ = await coarsen(
-        connection,
-        eligible,
-        end,
-        DREAM_SEED_BYTES,
-        DREAM_SEED_BYTES,
-        True,
-        lambda values: _seed_size(values, start, end, view_size),
-    )
-    accepted: list[Node] = []
-    for item in eligible:
-        if _seed_size([*accepted, item], start, end, view_size) > DREAM_SEED_BYTES:
-            end = item.start
+        accepted = [Node.from_graph(row) for row in rows]
+        if view_size(render_dream_view(accepted, start, end)) <= DREAM_SEED_BYTES:
             break
-        accepted.append(item)
-    references: list[Reference] = [
-        item.reference_for(ARCHIVE_GENERATION) for item in accepted
-    ]
+        if end == start + 1:
+            raise MemoryError("unavailable")
+        end = start + max(1, (end - start) // 2)
+    references: list[DreamReference] = [item.reference for item in accepted]
     # One ticket per conversational original, regardless of its part count.
     originals = (
         select(
@@ -186,7 +142,15 @@ async def dream_input(
                 )
                 or 1
             )
-        represented = await clip_nodes(connection, full, position, position + count)
+        represented = [
+            Node.from_graph(row)
+            for row in await tree.graph_frontier(
+                connection,
+                start=position,
+                cutoff=position + count,
+                revision=revision,
+            )
+        ]
         preview: list[Node] = []
         for item in represented:
             proposed: dict[str, JsonValue] = {
@@ -208,9 +172,7 @@ async def dream_input(
                 }
             )
             references.append(RecordReference(store=choice["store"], id=choice["id"]))
-            references.extend(
-                item.reference_for(ARCHIVE_GENERATION) for item in preview
-            )
+            references.extend(item.reference for item in preview)
     return DreamInput(
         generation=ARCHIVE_GENERATION,
         seed_start=start,
@@ -242,9 +204,17 @@ async def complete_dream(
         for reference in note.references:
             if reference not in available:
                 raise MemoryError("invalid_input")
-            if reference.kind == "range" and (
-                reference.generation != ARCHIVE_GENERATION
-                or reference.start + reference.count > seed.cutoff
+            if reference.kind == "leaf" and reference.position >= seed.cutoff:
+                raise MemoryError("invalid_input")
+            if (
+                reference.kind == "parent"
+                and await tree.graph_node(
+                    connection,
+                    reference.id,
+                    cutoff=seed.cutoff,
+                    revision=await tree.graph_revision(connection),
+                )
+                is None
             ):
                 raise MemoryError("invalid_input")
     state = await lock_state(connection)

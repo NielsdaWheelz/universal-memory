@@ -1,17 +1,21 @@
 from __future__ import annotations
 
+import heapq
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import cast
+from fractions import Fraction
+from hashlib import blake2s
+from secrets import token_bytes
+from typing import Literal, cast
 from uuid import UUID, uuid4
 from xml.sax.saxutils import escape
 
 from llm_tools import prompt_json_text
-from pydantic import JsonValue, ValidationError
-from sqlalchemy import func, literal, select, text, tuple_, update
+from pydantic import JsonValue
+from sqlalchemy import func, literal, or_, select, text, tuple_, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from sqlalchemy.sql.elements import ColumnElement
@@ -24,10 +28,12 @@ from .policy import (
     EMBEDDING_BATCH_SIZE,
     EXCHANGE_BYTES,
     MAIN_UPPER_BYTES,
+    NOTICE,
     POSITION_NOTICE,
     READ_STATEMENT_SECONDS,
     READY_VIEW_TARGET_BYTES,
     RECENT_BYTES,
+    RECENT_EXCHANGES,
     RESULT_BYTES,
     VIEW_PAGE_BYTES,
     VIEW_SNAPSHOTS,
@@ -43,20 +49,21 @@ from .schema import (
     memory_leaf,
     memory_log,
     memory_node,
+    memory_node_child,
     memory_state,
     source_conversation,
     source_record,
 )
 from .types import (
-    CompactionBatch,
     ConversationReceipt,
     DateResult,
     DreamInput,
     Event,
     Exchange,
     Lane,
-    NavigationNode,
+    LeafRef,
     Node,
+    NodeRef,
     Occurrence,
     OpenInput,
     OpenPage,
@@ -65,6 +72,7 @@ from .types import (
     SearchInput,
     SearchResult,
     Store,
+    ViewCoverage,
     ViewPage,
     ZoomResult,
 )
@@ -84,12 +92,19 @@ class EmbeddingCandidate:
 
 
 def render_ready_view(view: ReadyView) -> str:
+    browse = prompt_json_text({"cursor": view.browse_cursor})
     return (
-        tree.render(view.nodes, view.through, generation=view.generation)
-        + f"\nadmitted_through={view.admitted_through}. "
-        + f"{view.admitted_through - view.through} leaves outside the complete prefix. "
+        "historical evidence\n"
+        + dreaming.render_lines(view.nodes)
+        + f"\nbriefing represents {view.represented_ready_parts} ready parts; "
+        + f"{view.omitted_ready_parts} ready parts omitted. "
+        + f"through={view.through}, admitted_through={view.admitted_through}, "
+        + f"backlog={view.admitted_through - view.through}, "
+        + f"ledger generation={view.generation}. "
+        + f"browse the complete frozen view with memory_view({browse}). "
+        + "zoom useful handles; search if the briefing or zoom leaves a gap. "
         + "These positions do not establish capture freshness.\n"
-        + "Recent exchanges quote retained historical text and may overlap the prefix. "
+        + "Recent exchanges quote retained history and may overlap these entries. "
         + "omitted_bytes counts retained bytes left out of an excerpt. "
         + "Open the source event to check earlier capture omissions. "
         + "Terminal user-role text carries no verified authorship or present approval."
@@ -140,50 +155,58 @@ def render_nexus_ready_view(view: ReadyView) -> str:
 async def collect_ready_view(
     first: ViewPage, next_page: Callable[[str], Awaitable[ViewPage]]
 ) -> ReadyView:
-    """Assemble one frozen page sequence, validating each bounded prefix."""
-    page = first
-    cursors: set[str] = set()
+    """Consume only the bounded briefing, preserving the separate browse entry point."""
+    if first.mode != "brief" or first.browse_cursor is None:
+        raise MemoryError("unsupported")
+    coverage = {key: getattr(first, key) for key in ViewCoverage.model_fields}
     nodes: list[Node] = []
     recent: list[Exchange] = []
-    end = 0
+    cursors = {first.browse_cursor}
+    page = first
     while True:
         if (
-            page.generation != first.generation
-            or page.through != first.through
-            or page.admitted_through != first.admitted_through
+            page.mode != "brief"
+            or any(getattr(page, key) != value for key, value in coverage.items())
+            or (page is not first and page.browse_cursor is not None)
             or (recent and page.nodes)
-            or (page.nodes and page.nodes[0].start != end)
         ):
-            raise MemoryError("unsupported")
-        if page.nodes:
-            last = page.nodes[-1]
-            end = last.start + last.count
-        if page.recent and end != first.through:
             raise MemoryError("unsupported")
         nodes.extend(page.nodes)
         recent.extend(page.recent)
-        # Includes the rest of the prefix once complete. Every partial frame
-        # must also fit so malformed streams cannot accumulate unbounded text.
-        try:
-            value = ReadyView(
-                generation=first.generation,
-                nodes=tuple(nodes),
-                through=end,
-                admitted_through=first.admitted_through,
-                recent=tuple(recent),
-            )
-        except ValidationError:
-            raise MemoryError("unsupported") from None
-        if utf8_size(render_nexus_ready_view(value)) > MAIN_UPPER_BYTES:
+        if (
+            sum(len(node.text.encode()) for node in nodes) > MAIN_UPPER_BYTES
+            or len(recent) > RECENT_EXCHANGES
+        ):
             raise MemoryError("unsupported")
         if page.cursor is None:
-            if end != first.through:
-                raise MemoryError("unsupported")
-            return value
+            break
         if page.cursor in cursors:
             raise MemoryError("unsupported")
         cursors.add(page.cursor)
         page = await next_page(page.cursor)
+    try:
+        if list(dict.fromkeys(node.reference for node in nodes)) != [
+            node.reference for node in nodes
+        ]:
+            raise ValueError("duplicate node")
+        result = ReadyView(
+            **coverage,
+            nodes=tuple(nodes),
+            recent=tuple(recent),
+            browse_cursor=first.browse_cursor,
+        )
+        if utf8_size(render_nexus_ready_view(result)) > MAIN_UPPER_BYTES:
+            raise ValueError("oversized view")
+        return result
+    except ValueError:
+        raise MemoryError("unsupported") from None
+
+
+@dataclass(frozen=True, slots=True)
+class _Snapshot:
+    brief: ReadyView
+    full_ids: tuple[int, ...]
+    grant: str
 
 
 class MemoryStore:
@@ -213,8 +236,8 @@ class MemoryStore:
         self._read_engine = read_engine
         self._result_size = result_size
         self._view_size = view_size
-        self._ready = tree.Ready()
-        self._snapshots: OrderedDict[UUID, ReadyView] = OrderedDict()
+        self._cursor_key = token_bytes(32)
+        self._snapshots: OrderedDict[UUID, _Snapshot] = OrderedDict()
 
     async def append_occurrences(
         self,
@@ -274,7 +297,11 @@ class MemoryStore:
         try:
             async with self._read_engine.connect() as connection:
                 async with connection.begin():
-                    await connection.execute(text("SET TRANSACTION READ ONLY"))
+                    await connection.execute(
+                        text(
+                            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+                        )
+                    )
                     await connection.execute(
                         text(
                             f"SET LOCAL statement_timeout = '{READ_STATEMENT_SECONDS}s'"
@@ -297,82 +324,60 @@ class MemoryStore:
         return admitted if cutoff is None else cutoff
 
     async def main_view(self, cutoff: int) -> tuple[Node, ...]:
-        async with self._read() as connection:
-            return await tree.context_view(connection, cutoff, self._view_size)
+        return (await self.ready_view(cutoff)).nodes
 
     async def next_compaction(
-        self, connection: AsyncConnection, cutoff: int | None = None
-    ) -> CompactionBatch | None:
-        if not connection.in_transaction():
-            raise MemoryError("invalid_input")
-        # Only committed nodes enter the queue; a caller rollback remains retryable.
-        async with self._read() as reader:
-            return await self._ready.next(reader, cutoff, self._view_size)
-
-    async def complete_compaction(
         self,
         connection: AsyncConnection,
-        batch: CompactionBatch,
-        results: Sequence[Node],
-    ) -> tuple[Node, ...]:
-        return await tree.complete_compaction(
-            connection, batch, results, self._view_size
+        cutoff: int | None = None,
+        *,
+        role_revision: str = "",
+        similarity: float = tree.PAIR_SIMILARITY,
+    ) -> tree.WorkBatch | None:
+        return await tree.next_compaction(
+            connection,
+            cutoff,
+            role_revision=role_revision,
+            similarity=similarity,
+            view_size=self._view_size,
         )
 
-    async def ready_view(self, cutoff: int | None = None) -> ReadyView:
+    complete_compaction = staticmethod(tree.complete_compaction)
+
+    def _cursor(self, snapshot: UUID, mode: str, offset: int) -> str:
+        value = f"{snapshot}:{mode}:{offset}"
+        tag = blake2s(value.encode(), key=self._cursor_key, digest_size=12).hexdigest()
+        return f"{value}:{tag}"
+
+    async def ready_view(
+        self, cutoff: int | None = None, *, grant: str = "owner"
+    ) -> ReadyView:
+        _, snapshot = await self._snapshot(cutoff, grant)
+        return snapshot.brief
+
+    async def _snapshot(self, cutoff: int | None, grant: str) -> tuple[UUID, _Snapshot]:
+        identifier = uuid4()
+        browse_cursor = self._cursor(identifier, "full", 0)
         async with self._read() as connection:
             admitted = await self._cutoff(connection, cutoff)
-            empty = ReadyView(
-                generation=ARCHIVE_GENERATION,
-                nodes=(),
-                through=0,
+            ready = int(
+                await connection.scalar(select(memory_state.c.view_through)) or 0
+            )
+            through = min(ready, admitted)
+            revision = await tree.graph_revision(connection)
+            coverage = ViewCoverage(
+                revision=revision,
+                through=through,
                 admitted_through=admitted,
+                represented_ready_parts=0,
+                omitted_ready_parts=through,
+            )
+            empty = ReadyView(
+                **coverage.model_dump(),
+                nodes=(),
                 recent=(),
+                browse_cursor=browse_cursor,
             )
-            empty_native = self._view_size(render_ready_view(empty))
-            empty_nexus = utf8_size(render_nexus_ready_view(empty))
-
-            def exchange_size(recent: tuple[Exchange, ...]) -> int:
-                view = empty.model_copy(update={"recent": recent})
-                return max(
-                    self._view_size(render_ready_view(view)) - empty_native,
-                    utf8_size(render_nexus_ready_view(view)) - empty_nexus,
-                )
-
-            def fits(exchange: Exchange) -> bool:
-                return (
-                    exchange_size((exchange,)) <= EXCHANGE_BYTES
-                    and self._page_size(
-                        ViewPage(
-                            notice=POSITION_NOTICE,
-                            nodes=(),
-                            through=admitted,
-                            admitted_through=admitted,
-                            recent=(exchange,),
-                            cursor=f"{'f' * 36}:{2**63 - 1}",
-                        )
-                    )
-                    <= VIEW_PAGE_BYTES
-                )
-
-            recent = await retrieval.recent_exchanges(connection, admitted, fits)
-            if exchange_size(recent) > RECENT_BYTES:
-                raise MemoryError("unavailable")
-            state = (await connection.execute(select(memory_state))).mappings().one()
-            through = min(admitted, state["view_through"])
-            full = await tree.load_frontier(
-                connection, tree.frontier(state["main_parts"]), state["view_through"]
-            )
-            nodes = await tree.clip_nodes(connection, full, 0, through)
-
-            def value(items: Sequence[Node]) -> ReadyView:
-                return ReadyView(
-                    generation=ARCHIVE_GENERATION,
-                    nodes=tuple(items),
-                    through=items[-1].start + items[-1].count if items else 0,
-                    admitted_through=admitted,
-                    recent=recent,
-                )
 
             def size(view: ReadyView) -> int:
                 return max(
@@ -380,120 +385,273 @@ class MemoryStore:
                     utf8_size(render_nexus_ready_view(view)),
                 )
 
-            best: ReadyView | None = None
-            best_size = MAIN_UPPER_BYTES + 1
-            while True:
-                view = value(nodes)
-                measured = size(view)
-                if measured <= READY_VIEW_TARGET_BYTES:
-                    return view
-                if measured < best_size:
-                    best, best_size = view, measured
-                if not await tree.merge_next(connection, nodes, through):
-                    break
-            if best is not None:
-                return best
+            base_size = size(empty)
 
-            fitting: list[Node] = []
-            for item in nodes:
-                if size(value((*fitting, item))) > MAIN_UPPER_BYTES:
+            def fits(exchange: Exchange) -> bool:
+                preview = empty.model_copy(update={"recent": (exchange,)})
+                page = ViewPage(
+                    **coverage.model_dump(),
+                    mode="brief",
+                    notice=NOTICE,
+                    nodes=(),
+                    recent=(exchange,),
+                    pending=(),
+                    cursor=self._cursor(identifier, "brief", 2**63 - 1),
+                    browse_cursor=browse_cursor,
+                )
+                return (
+                    size(preview) - base_size <= EXCHANGE_BYTES
+                    and self._page_size(page) <= VIEW_PAGE_BYTES
+                )
+
+            recent = await retrieval.recent_exchanges(connection, admitted, fits)
+            template = empty.model_copy(update={"recent": recent})
+            if size(template) - base_size > RECENT_BYTES:
+                raise MemoryError("unavailable")
+
+            def brief(rows: Sequence[tree.GraphNode]) -> ReadyView:
+                entries = tuple(
+                    Node.from_graph(row)
+                    for row in sorted(rows, key=lambda r: (r.first_position, r.id))
+                )
+                represented = sum(entry.count for entry in entries)
+                return template.model_copy(
+                    update={
+                        "nodes": entries,
+                        "represented_ready_parts": represented,
+                        "omitted_ready_parts": through - represented,
+                    }
+                )
+
+            # Freeze identities, then load only the prose that could fit.
+            frontier = await tree.graph_frontier_ids(
+                connection, cutoff=through, revision=revision
+            )
+            if sum(1 << level for _, level, _, _ in frontier) != through:
+                raise MemoryError("unavailable")
+            full_ids = tuple(row[0] for row in frontier)
+            protected: set[int] = set()
+            intervals = [
+                memory_node.c.leaf_position.between(
+                    q.first_position, q.first_position + q.part_count - 1
+                )
+                for e in recent
+                for q in (e.preceding, *e.owner, e.following)
+                if q is not None
+            ]
+            if intervals:
+                ancestors = (
+                    select(memory_node.c.id.label("id"))
+                    .where(or_(*intervals), memory_node.c.id <= revision)
+                    .cte(recursive=True)
+                )
+                ancestors = ancestors.union(
+                    select(memory_node_child.c.parent_id)
+                    .join(ancestors, memory_node_child.c.child_id == ancestors.c.id)
+                    .where(memory_node_child.c.parent_id <= revision)
+                )
+                protected.update(
+                    (await connection.scalars(select(ancestors.c.id))).all()
+                )
+            eviction = sorted(
+                frontier, key=lambda r: (r[0] in protected, bool(r[1]), r[2], r[0])
+            )
+            active: dict[int, tree.GraphNode] = {}
+            offset = len(eviction)
+            while offset:
+                stop = offset
+                offset = max(0, stop - max(64, len(active)))
+                ids = tuple(row[0] for row in eviction[offset:stop])
+                fetched = await tree.graph_nodes(
+                    connection, ids, cutoff=through, revision=revision
+                )
+                if len(fetched) != len(ids):
+                    raise MemoryError("unavailable")
+                active.update(fetched)
+                if size(brief(tuple(active.values()))) > MAIN_UPPER_BYTES:
                     break
-                fitting.append(item)
-            return value(fitting)
+            roots = tuple(active.values())
+            queue = [
+                (
+                    Fraction(through - row.last_position, row.count // 2),
+                    -row.first_position,
+                    row.id,
+                )
+                for row in roots
+                if row.level
+            ]
+            heapq.heapify(queue)
+            view = brief(roots)
+            while queue and size(view) < READY_VIEW_TARGET_BYTES:
+                _, _, parent_id = heapq.heappop(queue)
+                parent = active.pop(parent_id)
+                children = await tree.graph_children(
+                    connection, parent_id, cutoff=through, revision=revision
+                )
+                if len(children) != 2:
+                    raise MemoryError("unavailable")
+                for child in children:
+                    active[child.id] = child
+                proposed = brief(tuple(active.values()))
+                if size(proposed) > READY_VIEW_TARGET_BYTES:
+                    del active[children[0].id], active[children[1].id]
+                    active[parent_id] = parent
+                    break
+                view = proposed
+                for child in children:
+                    if child.level:
+                        heapq.heappush(
+                            queue,
+                            (
+                                Fraction(
+                                    through - child.last_position, child.count // 2
+                                ),
+                                -child.first_position,
+                                child.id,
+                            ),
+                        )
+
+            if size(view) > MAIN_UPPER_BYTES:
+                # Keep the largest suffix that fits both surfaces.
+                removal = [active[row[0]] for row in eviction[offset:]]
+                low, high = 0, len(removal)
+                while low < high:
+                    mid = (low + high) // 2
+                    if size(brief(removal[mid:])) <= MAIN_UPPER_BYTES:
+                        high = mid
+                    else:
+                        low = mid + 1
+                view = brief(removal[low:])
+            else:
+                full_ids = tuple(
+                    row.id
+                    for row in sorted(
+                        active.values(), key=lambda row: (row.first_position, row.id)
+                    )
+                )
+            snapshot = _Snapshot(view, full_ids, grant)
+        self._snapshots[identifier] = snapshot
+        if len(self._snapshots) > VIEW_SNAPSHOTS:
+            self._snapshots.popitem(last=False)
+        return identifier, snapshot
 
     def _page_size(self, page: ViewPage) -> int:
         wire = page.model_dump(mode="json")
         return max(encoded_size(wire), self._result_size(wire))
 
     async def view(
-        self, cursor: str | None = None, cutoff: int | None = None
+        self,
+        cursor: str | None = None,
+        cutoff: int | None = None,
+        *,
+        grant: str = "owner",
     ) -> ViewPage:
         offset = 0
+        mode: Literal["brief", "full"] = "brief"
         if cursor is None:
-            snapshot = await self.ready_view(cutoff)
-            identifier = uuid4()
-            self._snapshots[identifier] = snapshot
-            if len(self._snapshots) > VIEW_SNAPSHOTS:
-                self._snapshots.popitem(last=False)
+            identifier, snapshot = await self._snapshot(cutoff, grant)
         else:
             try:
-                identifier_text, offset_text = cursor.split(":")
-                identifier, offset = UUID(identifier_text), int(offset_text)
-            except (ValueError, AttributeError):
+                key, projection, raw_offset, _ = cursor.split(":")
+                identifier, offset = UUID(key), int(raw_offset)
+                if (
+                    len(cursor) > CURSOR_CHARACTERS
+                    or projection not in ("brief", "full")
+                    or offset < 0
+                    or cursor != self._cursor(identifier, projection, offset)
+                ):
+                    raise ValueError
+                mode = projection
+                snapshot = self._snapshots[identifier]
+            except (AttributeError, ValueError, KeyError):
                 raise MemoryError("stale_view") from None
-            snapshot = self._snapshots.get(identifier)
-            if (
-                snapshot is None
-                or not 0 < offset < len(snapshot.nodes) + len(snapshot.recent)
-                or len(cursor) > CURSOR_CHARACTERS
+            if snapshot.grant != grant or (
+                cutoff is not None and snapshot.brief.admitted_through > cutoff
             ):
                 raise MemoryError("stale_view")
-            if cutoff is not None and snapshot.admitted_through > cutoff:
-                raise MemoryError("invalid_input")
-        items = (*snapshot.nodes, *snapshot.recent)
+        b = snapshot.brief
+        full = mode == "full"
+        length = (
+            len(snapshot.full_ids) + b.admitted_through - b.through
+            if full
+            else len(b.nodes) + len(b.recent)
+        )
+        if (offset and offset >= length) or (cursor and not full and offset == 0):
+            raise MemoryError("stale_view")
+        nodes: list[Node] = []
+        recent: list[Exchange] = []
+        pending: list[LeafRef] = []
 
         def page(stop: int) -> ViewPage:
-            selected = items[offset:stop]
             return ViewPage(
-                notice=POSITION_NOTICE,
-                nodes=tuple(
-                    NavigationNode.from_node(item, snapshot.generation)
-                    for item in selected
-                    if isinstance(item, Node)
-                ),
-                through=snapshot.through,
-                admitted_through=snapshot.admitted_through,
-                recent=tuple(item for item in selected if isinstance(item, Exchange)),
-                cursor=f"{identifier}:{stop}" if stop < len(items) else None,
+                mode=mode,
+                notice=NOTICE,
+                revision=b.revision,
+                through=b.through,
+                admitted_through=b.admitted_through,
+                represented_ready_parts=b.through
+                if full
+                else b.represented_ready_parts,
+                omitted_ready_parts=0 if full else b.omitted_ready_parts,
+                nodes=tuple(nodes),
+                recent=tuple(recent),
+                pending=tuple(pending),
+                browse_cursor=b.browse_cursor if cursor is None else None,
+                cursor=self._cursor(identifier, mode, stop) if stop < length else None,
             )
 
         stop = offset
-        for next_stop in range(offset + 1, len(items) + 1):
-            if self._page_size(page(next_stop)) > VIEW_PAGE_BYTES:
-                break
-            stop = next_stop
-        if offset < len(items) and stop == offset:
-            raise MemoryError("unavailable")
+        batch: dict[int, tree.GraphNode] = {}
+        async with self._read() as db:
+            current = await self._cutoff(db, cutoff)
+            if b.admitted_through > current:
+                raise MemoryError("stale_view")
+            while stop < length:
+                if full and stop < len(snapshot.full_ids):
+                    graph_id = snapshot.full_ids[stop]
+                    if graph_id not in batch:
+                        batch = await tree.graph_nodes(
+                            db,
+                            snapshot.full_ids[stop : stop + 64],
+                            cutoff=b.through,
+                            revision=b.revision,
+                        )
+                    if graph_id not in batch:
+                        raise MemoryError("stale_view")
+                    nodes.append(Node.from_graph(batch[graph_id]))
+                elif full:
+                    pending.append(
+                        LeafRef(position=b.through + stop - len(snapshot.full_ids))
+                    )
+                elif stop < len(b.nodes):
+                    nodes.append(b.nodes[stop])
+                else:
+                    recent.append(b.recent[stop - len(b.nodes)])
+                if self._page_size(page(stop + 1)) > VIEW_PAGE_BYTES:
+                    if full and stop >= len(snapshot.full_ids):
+                        pending.pop()
+                    elif not full and stop >= len(b.nodes):
+                        recent.pop()
+                    else:
+                        nodes.pop()
+                    if stop == offset:
+                        raise MemoryError("unavailable")
+                    break
+                stop += 1
         return page(stop)
 
-    async def zoom(
-        self, start: int, count: int, cutoff: int | None = None, *, generation: int = 1
-    ) -> ZoomResult:
-        if generation != ARCHIVE_GENERATION:
-            raise MemoryError("retired_range")
-        coordinates = tree.key(start, count)
+    async def zoom(self, node: NodeRef, cutoff: int | None = None) -> ZoomResult:
         async with self._read() as connection:
             admitted = await self._cutoff(connection, cutoff)
-            if start + count > admitted:
-                raise MemoryError("invalid_input")
-            completed = await connection.scalar(
-                select(memory_node.c.text).where(
-                    memory_node.c.level == coordinates[0],
-                    memory_node.c.node_index == coordinates[1],
-                )
-            )
-            if completed is None:
-                raise MemoryError("unavailable")
-            if count > 1:
-                half = count // 2
-                children = (tree.key(start, half), tree.key(start + half, half))
-                values = await tree.texts(connection, children)
-                if len(values) != 2:
-                    raise MemoryError("unavailable")
-                result = ZoomResult(
-                    notice=POSITION_NOTICE,
-                    nodes=tuple(
-                        NavigationNode.from_node(
-                            tree.node(child, values[child]), ARCHIVE_GENERATION
-                        )
-                        for child in children
-                    ),
-                )
-            else:
+            if isinstance(node, LeafRef):
+                if node.position >= admitted:
+                    raise MemoryError("not_found")
                 leaf = (
                     (
                         await connection.execute(
-                            select(memory_leaf).where(memory_leaf.c.position == start)
+                            select(memory_leaf).where(
+                                memory_leaf.c.position == node.position
+                            )
                         )
                     )
                     .mappings()
@@ -509,13 +667,24 @@ class MemoryStore:
                 if original is None:
                     raise MemoryError("not_found")
                 result = retrieval.leaf_zoom(original)
-            if (
-                max(
-                    encoded_size(result.model_dump(mode="json")),
-                    self._result_size(result.model_dump(mode="json")),
+            else:
+                revision = await tree.graph_revision(connection)
+                parent = await tree.graph_node(
+                    connection, node.id, cutoff=admitted, revision=revision
                 )
-                > RESULT_BYTES
-            ):
+                if parent is None or not parent.level:
+                    raise MemoryError("not_found")
+                children = await tree.graph_children(
+                    connection, node.id, cutoff=admitted, revision=revision
+                )
+                if len(children) != 2:
+                    raise MemoryError("unavailable")
+                result = ZoomResult(
+                    notice=NOTICE,
+                    nodes=tuple(Node.from_graph(child) for child in children),
+                )
+            wire = result.model_dump(mode="json")
+            if max(encoded_size(wire), self._result_size(wire)) > RESULT_BYTES:
                 raise MemoryError("unavailable")
             return result
 
@@ -574,9 +743,6 @@ class MemoryStore:
         cutoff: int | None = None,
     ) -> SearchResult:
         async with self._read() as connection:
-            await connection.execute(
-                text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            )
             return await retrieval.search(
                 connection,
                 value,
@@ -591,18 +757,8 @@ class MemoryStore:
                 connection, await self._cutoff(connection, cutoff), self._view_size
             )
 
-    async def rebuild(
-        self,
-        connection: AsyncConnection,
-        start: int | None = None,
-        count: int | None = None,
-        *,
-        generation: int = 1,
-    ) -> None:
-        if start is not None and generation != ARCHIVE_GENERATION:
-            raise MemoryError("retired_range")
-        await tree.rebuild(connection, start, count, self._view_size)
-        self._ready = tree.Ready()
+    async def rebuild(self, connection: AsyncConnection) -> None:
+        await tree.rebuild(connection)
         self._snapshots.clear()
 
     async def embedding_candidates(
@@ -689,11 +845,7 @@ class MemoryStore:
             state = dict(
                 (await connection.execute(select(memory_state))).mappings().one()
             )
-            total = cast(int, state["leaf_count"])
-            built = int(
-                await connection.scalar(select(func.count()).select_from(memory_node))
-                or 0
-            )
+            compression = await tree.compaction_status(connection)
             eligible = int(
                 await connection.scalar(
                     select(func.count())
@@ -768,12 +920,7 @@ class MemoryStore:
                 }
 
             return {
-                "compression": {
-                    "leaf_count": total,
-                    "view_through": state["view_through"],
-                    "missing_nodes": 2 * total - total.bit_count() - built,
-                    "compaction_error": cast(JsonValue, state["compaction_error"]),
-                },
+                "compression": cast(JsonValue, compression),
                 "dreaming": {
                     "dream_through": state["dream_through"],
                     "eligible_backlog": eligible,

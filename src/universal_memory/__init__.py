@@ -1,4 +1,5 @@
 from .archive import note_id
+from .dreaming import render_dream_view
 from .policy import MemoryError
 from .store import (
     MemoryStore,
@@ -6,11 +7,8 @@ from .store import (
     render_nexus_ready_view,
     render_ready_view,
 )
-from .tree import render_dream_view
 from .types import (
     BaselineError,
-    CompactionBatch,
-    CompactionTask,
     Conversation,
     ConversationReceipt,
     DateInput,
@@ -22,12 +20,15 @@ from .types import (
     EventIdentity,
     Lane,
     LaneReceipt,
+    LeafRef,
     NexusSubmission,
     Node,
+    NodeRef,
     NoteProducer,
     NoteReceipt,
     OpenInput,
     OpenPage,
+    ParentRef,
     RangeReference,
     ReadyView,
     Record,
@@ -46,8 +47,6 @@ from .types import (
 
 __all__ = [
     "BaselineError",
-    "CompactionBatch",
-    "CompactionTask",
     "Conversation",
     "ConversationReceipt",
     "DateInput",
@@ -59,14 +58,17 @@ __all__ = [
     "EventIdentity",
     "Lane",
     "LaneReceipt",
+    "LeafRef",
     "MemoryError",
     "MemoryStore",
     "NexusSubmission",
     "Node",
+    "NodeRef",
     "NoteProducer",
     "NoteReceipt",
     "OpenInput",
     "OpenPage",
+    "ParentRef",
     "RangeReference",
     "ReadyView",
     "Record",

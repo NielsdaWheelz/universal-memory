@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Literal, Self, cast
+from typing import TYPE_CHECKING, Annotated, Literal, Self, cast
 from uuid import UUID
 
 from pydantic import (
@@ -23,10 +23,7 @@ from pydantic import (
 )
 
 from .policy import (
-    ARCHIVE_GENERATION,
     BATCH_EVENTS,
-    COMPACTION_BATCH_SIZE,
-    COMPACTION_READY_WINDOW,
     CURSOR_CHARACTERS,
     DREAM_NOTES,
     DREAM_REFERENCES,
@@ -43,6 +40,10 @@ from .policy import (
     redact_secrets,
     validate_association,
 )
+
+if TYPE_CHECKING:
+    from .tree import GraphNode
+
 
 type NativeProvider = Literal["codex", "claude", "jarvis"]
 type Provider = Literal["codex", "claude", "jarvis", "nexus"]
@@ -198,8 +199,19 @@ class RangeReference(Closed):
         return self
 
 
+class LeafRef(Closed):
+    kind: Literal["leaf"] = "leaf"
+    position: int = Field(ge=0)
+
+
+class ParentRef(Closed):
+    kind: Literal["parent"] = "parent"
+    id: int = Field(gt=0)
+
+
+type NodeRef = Annotated[LeafRef | ParentRef, Field(discriminator="kind")]
 type Reference = Annotated[
-    RecordReference | RangeReference, Field(discriminator="kind")
+    RecordReference | RangeReference | LeafRef | ParentRef, Field(discriminator="kind")
 ]
 
 
@@ -611,6 +623,24 @@ def memory_reference_attributes(tool_name: str, value: object) -> dict[str, Json
                     ] = None
                 except ValueError:
                     pass
+            # A saved line explicitly carries its navigation handle.
+            handle = fields.get("node")
+            if isinstance(handle, dict):
+                try:
+                    found[TypeAdapter(NodeRef).validate_python(handle)] = None
+                except ValueError:
+                    pass
+            if (
+                tool_name in {"memory.view", "memory_view"}
+                and fields.get("mode") == "full"
+            ):
+                suffix = fields.get("pending")
+                if isinstance(suffix, list):
+                    for entry in cast(list[object], suffix):
+                        try:
+                            found[LeafRef.model_validate(entry)] = None
+                        except ValueError:
+                            pass
             key = fields.get("submission_id")
             if tool_name in {"memory_save_note", "memory.save_note"} and isinstance(
                 key, str
@@ -708,30 +738,52 @@ class ConversationReceipt(Closed):
 
 
 class Node(Closed):
-    start: int
-    count: int
+    node: NodeRef
+    level: int = Field(ge=0, le=62)
+    first: int = Field(ge=0)
+    last: int = Field(ge=0)
     text: str
 
-    @property
-    def reference(self) -> RangeReference:
-        return self.reference_for(1)
-
-    def reference_for(self, generation: ArchiveGeneration) -> RangeReference:
-        return RangeReference(generation=generation, start=self.start, count=self.count)
-
-
-class NavigationNode(Node):
-    generation: ArchiveGeneration
-
     @classmethod
-    def from_node(cls, node: Node, generation: ArchiveGeneration) -> Self:
+    def from_graph(cls, row: GraphNode) -> Self:
+        handle: NodeRef = (
+            LeafRef(position=row.leaf_position)
+            if row.leaf_position is not None
+            else ParentRef(id=row.id)
+        )
         return cls(
-            start=node.start, count=node.count, text=node.text, generation=generation
+            node=handle,
+            level=row.level,
+            first=row.first_position,
+            last=row.last_position,
+            text=row.text,
         )
 
     @property
-    def reference(self) -> RangeReference:
-        return self.reference_for(self.generation)
+    def reference(self) -> NodeRef:
+        return self.node
+
+    @property
+    def count(self) -> int:
+        return 1 << self.level
+
+    @model_validator(mode="after")
+    def bounds(self) -> Self:
+        if self.last - self.first + 1 < self.count:
+            raise ValueError("node bounds cannot contain its leaves")
+        if isinstance(self.node, LeafRef):
+            if (
+                self.level
+                or self.first != self.node.position
+                or self.last != self.first
+            ):
+                raise ValueError("leaf position differs from its bounds")
+        elif self.level == 0:
+            raise ValueError("a parent has two children")
+        return self
+
+
+NavigationNode = Node
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -816,67 +868,35 @@ class Exchange(Closed):
         return self
 
 
-def _view_end(
-    start: int,
-    through: int,
-    admitted: int,
-    nodes: tuple[Node, ...],
-    recent: tuple[Exchange, ...],
-) -> int:
-    if not 0 <= start <= through <= admitted <= 2**63 - 1:
-        raise ValueError("invalid memory coverage")
-    for node in nodes:
-        if node.reference.start != start:
-            raise ValueError("memory prefix is discontinuous")
-        start += node.count
-    if start > through:
-        raise ValueError("memory prefix exceeds coverage")
-    owners: set[EventIdentity] = set()
-    for exchange in recent:
-        for excerpt in (exchange.preceding, *exchange.owner, exchange.following):
-            if excerpt is None:
-                continue
-            if excerpt.first_position + excerpt.part_count > admitted:
-                raise ValueError("recent evidence exceeds admitted coverage")
-            if excerpt.role == "owner":
-                if excerpt.event in owners:
-                    raise ValueError("recent owner evidence is repeated")
-                owners.add(excerpt.event)
-    return start
-
-
-class ReadyView(Closed):
-    generation: ArchiveGeneration = Field(default=1, exclude_if=lambda n: n == 1)
-    nodes: tuple[Node, ...]
-    through: int
-    admitted_through: int
-    recent: tuple[Exchange, ...] = Field(max_length=RECENT_EXCHANGES)
+class ViewCoverage(Closed):
+    revision: int = Field(ge=0)
+    through: int = Field(ge=0)
+    admitted_through: int = Field(ge=0)
+    represented_ready_parts: int = Field(ge=0)
+    omitted_ready_parts: int = Field(ge=0)
 
     @model_validator(mode="after")
-    def complete_prefix(self) -> Self:
-        if _view_end(
-            0, self.through, self.admitted_through, self.nodes, self.recent
-        ) != (self.through):
-            raise ValueError("memory prefix is incomplete")
+    def coverage(self) -> Self:
+        if not (
+            self.represented_ready_parts + self.omitted_ready_parts
+            == self.through
+            <= self.admitted_through
+        ):
+            raise ValueError("inconsistent ready coverage")
         return self
 
 
-class CompactionTask(Closed):
-    start: int
-    count: int
-    source: str
-
-
-class CompactionBatch(Closed):
-    tasks: tuple[CompactionTask, ...] = Field(max_length=COMPACTION_BATCH_SIZE)
-    copies: tuple[Node, ...] = Field(max_length=COMPACTION_READY_WINDOW)
-    context: str
-    context_through: int
+class ReadyView(ViewCoverage):
+    # Generation continues to identify the append-only ledger for memory_date.
+    generation: Literal[2] = 2
+    nodes: tuple[Node, ...]
+    recent: tuple[Exchange, ...] = Field(max_length=RECENT_EXCHANGES)
+    browse_cursor: str = Field(max_length=CURSOR_CHARACTERS)
 
     @model_validator(mode="after")
-    def nonempty(self) -> Self:
-        if not self.tasks and not self.copies:
-            raise ValueError("compaction batch is empty")
+    def complete_brief(self) -> Self:
+        if self.represented_ready_parts != sum(node.count for node in self.nodes):
+            raise ValueError("briefing node count disagrees with its coverage")
         return self
 
 
@@ -887,6 +907,11 @@ class Sample(Closed):
     partial_coverage: bool
 
 
+type DreamReference = Annotated[
+    RecordReference | LeafRef | ParentRef, Field(discriminator="kind")
+]
+
+
 class DreamInput(Closed):
     generation: ArchiveGeneration = Field(default=1, exclude_if=lambda n: n == 1)
     seed_start: int
@@ -894,43 +919,52 @@ class DreamInput(Closed):
     cutoff: int
     nodes: tuple[Node, ...]
     sample: tuple[Sample, ...]
-    references: tuple[Reference, ...]
+    references: tuple[DreamReference, ...]
 
 
 class DreamNote(Closed):
     text: str
-    references: tuple[Reference, ...] = Field(min_length=1, max_length=DREAM_REFERENCES)
+    references: tuple[DreamReference, ...] = Field(
+        min_length=1, max_length=DREAM_REFERENCES
+    )
 
 
 class DreamResult(Closed):
     notes: tuple[DreamNote, ...] = Field(max_length=DREAM_NOTES)
 
 
-class ViewPage(Closed):
-    @property
-    def generation(self) -> ArchiveGeneration:
-        return self.nodes[0].generation if self.nodes else ARCHIVE_GENERATION
-
+class ViewPage(ViewCoverage):
+    generation: Literal[2] = 2
+    mode: Literal["brief", "full"]
     notice: str
-    nodes: tuple[NavigationNode, ...]
-    through: int
-    admitted_through: int
+    nodes: tuple[Node, ...]
     recent: tuple[Exchange, ...] = Field(max_length=RECENT_EXCHANGES)
+    pending: tuple[LeafRef, ...]
     cursor: str | None = Field(max_length=CURSOR_CHARACTERS)
+    browse_cursor: str | None = Field(max_length=CURSOR_CHARACTERS)
 
     @model_validator(mode="after")
     def continuation(self) -> Self:
-        if self.cursor is not None and not (self.nodes or self.recent):
-            raise ValueError("memory continuation has no items")
-        if any(node.generation != self.generation for node in self.nodes):
-            raise ValueError("view nodes must belong to the page generation")
-        _view_end(
-            self.nodes[0].start if self.nodes else 0,
-            self.through,
-            self.admitted_through,
-            self.nodes,
-            self.recent,
-        )
+        if self.cursor and not (self.nodes or self.recent or self.pending):
+            raise ValueError("empty continuation")
+        if self.mode == "full" and (
+            self.recent or self.omitted_ready_parts or self.browse_cursor
+        ):
+            raise ValueError("invalid full view")
+        if self.mode == "brief" and self.pending:
+            raise ValueError("briefing cannot enumerate the pending suffix")
+        if any(row.last >= self.through for row in self.nodes) or any(
+            not self.through <= ref.position < self.admitted_through
+            for ref in self.pending
+        ):
+            raise ValueError("entry outside frozen bounds")
+        for exchange in self.recent:
+            for quote in (exchange.preceding, *exchange.owner, exchange.following):
+                if (
+                    quote
+                    and quote.first_position + quote.part_count > self.admitted_through
+                ):
+                    raise ValueError("recent excerpt outside frozen bounds")
         return self
 
 
@@ -959,14 +993,7 @@ class ViewInput(Closed):
 
 
 class ZoomInput(Closed):
-    generation: Literal[1, 2] = 1
-    start: int = Field(ge=0)
-    count: int = Field(gt=0)
-
-    @model_validator(mode="after")
-    def aligned(self) -> Self:
-        RangeReference(start=self.start, count=self.count)
-        return self
+    node: NodeRef
 
 
 class DateInput(Closed):

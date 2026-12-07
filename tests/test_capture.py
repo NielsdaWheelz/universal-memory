@@ -9,6 +9,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from llm_tools.schema import strict_encode
+from pydantic import ValidationError
 from sqlalchemy import func, insert, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
@@ -18,9 +19,11 @@ from universal_memory import (
     Event,
     EventIdentity,
     Lane,
+    LeafRef,
     MemoryError,
     MemoryStore,
     OpenInput,
+    ZoomInput,
     collect_ready_view,
     memory_reference_attributes,
     render_ready_view,
@@ -403,8 +406,8 @@ class Capture(unittest.IsolatedAsyncioTestCase):
         async with self.engine.begin() as connection:
             task = await self.store.next_compaction(connection)
             assert task is not None and task.copies and not task.tasks
-            await self.store.complete_compaction(connection, task, ())
-        zoomed = await self.store.zoom(0, 1, generation=ARCHIVE_GENERATION)
+            await self.store.complete_compaction(connection, task, {})
+        zoomed = await self.store.zoom(LeafRef(position=0))
         assert zoomed.record is not None
         self.assertEqual(zoomed.record.text, prefix.text)
         self.assertLessEqual(
@@ -473,8 +476,8 @@ class Capture(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaisesRegex(MemoryError, "^retired_range$"):
             await self.store.date(0)
-        with self.assertRaisesRegex(MemoryError, "^retired_range$"):
-            await self.store.zoom(0, 1)
+        with self.assertRaises(ValidationError):
+            ZoomInput.model_validate({"generation": 1, "start": 0, "count": 1})
         self.assertEqual(
             (await self.store.date(0, generation=ARCHIVE_GENERATION)).position, 0
         )
@@ -514,16 +517,18 @@ class Capture(unittest.IsolatedAsyncioTestCase):
             }
             attrs = memory_reference_attributes("memory.view", {"value": current})
             self.assertEqual(attrs["references"], [expected])
-            page = ViewPage.model_validate_json(json.dumps(current))
-            self.assertEqual(page.generation, generation)
-            self.assertEqual(page.nodes[0].reference.generation, generation)
+            with self.assertRaises(ValidationError):
+                ViewPage.model_validate_json(json.dumps(current))
 
-            async def no_more(cursor: str) -> ViewPage:
-                raise AssertionError(cursor)
+        first = await self.store.view()
 
-            view = await collect_ready_view(page, no_more)
-            self.assertEqual(view.generation, generation)
-            self.assertEqual("generation=2" in render_ready_view(view), generation == 2)
+        async def no_more(cursor: str) -> ViewPage:
+            raise AssertionError(cursor)
+
+        view = await collect_ready_view(first, no_more)
+        self.assertEqual(view.generation, ARCHIVE_GENERATION)
+        self.assertEqual(view.browse_cursor, first.browse_cursor)
+        self.assertIn("ledger generation=2", render_ready_view(view))
         self.assertLessEqual(len(POSITION_NOTICE.encode()), len(NOTICE.encode()))
         synthesis = {"seed_start": 0, "seed_end": 1, "references": [legacy]}
         self.assertEqual(
