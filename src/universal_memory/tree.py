@@ -352,6 +352,7 @@ def _eligible(anchor: GraphNode, cutoff: int):
         memory_node.c.id < anchor.id,
         memory_node.c.level == anchor.level,
         memory_node.c.last_position < cutoff,
+        nonblank_text(memory_node.c.match_text),
         ~exists(
             select(memory_node_child.c.child_id).where(
                 memory_node_child.c.child_id == memory_node.c.id
@@ -459,7 +460,6 @@ async def _stage_selection(
                 exists(
                     select(memory_node.c.id).where(
                         eligible,
-                        nonblank_text(memory_node.c.match_text),
                         or_(
                             memory_node.c.embedding.is_(None),
                             memory_node.c.embedding_model.is_distinct_from(model),
