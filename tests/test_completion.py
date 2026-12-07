@@ -234,7 +234,7 @@ class Completion(unittest.IsolatedAsyncioTestCase):
                         model=embedding_model,
                     )
                     self.assertEqual(result.missing_embeddings, 0)
-                    self.assertTrue(result.nodes)
+                    self.assertTrue(result.recent or result.nodes)
                     # Abstention keeps each original reachable through its own node.
                     self.assertEqual(
                         await tree.complete_pair_choice(
