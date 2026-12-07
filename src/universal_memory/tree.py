@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from typing import Literal, cast
+from typing import Literal, TypedDict, cast
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
@@ -1406,7 +1406,18 @@ async def compaction_due(
     )
 
 
-async def compaction_status(connection: AsyncConnection, cutoff: int | None = None):
+class CompactionStatus(TypedDict):
+    through: int
+    admitted_through: int
+    work: dict[str, dict[str, int]]
+    failed_jobs: list[dict[str, int | str | None]]
+    cutover_embeddings: dict[str, int]
+    next_compaction_at: str | None
+
+
+async def compaction_status(
+    connection: AsyncConnection, cutoff: int | None = None
+) -> CompactionStatus:
     state = (await connection.execute(select(memory_state))).mappings().one()
     bound = _bound(cast(int, state["leaf_count"]), cutoff)
     work = memory_compaction_work
