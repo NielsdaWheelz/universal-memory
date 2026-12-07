@@ -49,6 +49,7 @@ from .schema import (
     embedding_text,
     memory_leaf,
     memory_log,
+    memory_node,
     memory_retired_source_record,
     memory_summary,
     nonblank_text,
@@ -66,6 +67,9 @@ from .types import (
     OpenPage,
     OpenWindow,
     OpenWindowSide,
+    PairSearchCandidate,
+    PairSearchInput,
+    PairSearchResult,
     Preview,
     Provenance,
     Record,
@@ -758,12 +762,13 @@ async def _window_side(
     ), records
 
 
-async def _open_window(
+async def _window_anchor(
     connection: AsyncConnection,
     identity: RecordReference,
     cutoff: int,
-    size: ResultSize,
-) -> OpenPage:
+    *,
+    complete: bool = True,
+) -> RowMapping | None:
     hit = source_record.alias("hit")
     anchor = (
         (
@@ -774,10 +779,39 @@ async def _open_window(
                         _HEAD.c.conversation_id == hit.c.conversation_id,
                         _HEAD.c.sequence == hit.c.sequence - hit.c.part,
                     ),
-                ).where(hit.c.id == identity.id, _complete_event(cutoff))
+                ).where(
+                    hit.c.id == identity.id,
+                    _complete_event(cutoff)
+                    if complete
+                    else select(memory_leaf.c.position)
+                    .where(memory_leaf.c.source_record_id == hit.c.id)
+                    .correlate(hit)
+                    .scalar_subquery()
+                    < cutoff,
+                )
             )
         ).mappings()
     ).one_or_none()
+    return anchor
+
+
+async def preceding_speech(
+    connection: AsyncConnection, identity: RecordReference, cutoff: int
+) -> tuple[Preview, ...]:
+    anchor = await _window_anchor(connection, identity, cutoff, complete=False)
+    if anchor is None:
+        return ()
+    _, rows = await _window_side(connection, anchor, cutoff, before=True)
+    return tuple(preview(row) for row in reversed(rows))
+
+
+async def _open_window(
+    connection: AsyncConnection,
+    identity: RecordReference,
+    cutoff: int,
+    size: ResultSize,
+) -> OpenPage:
+    anchor = await _window_anchor(connection, identity, cutoff)
     if anchor is None:
         raise MemoryError(
             "retired" if await _retired_record(connection, identity) else "not_found"
@@ -940,6 +974,50 @@ async def open_records(
     return open_page(tuple(records), digest, cutoff, next_offset, total - next_offset)
 
 
+def _keyword(body: ColumnElement[str], query: str):
+    english = func.to_tsvector(literal_column("'english'::regconfig"), body)
+    simple = func.to_tsvector(literal_column("'simple'::regconfig"), body)
+    eq = func.websearch_to_tsquery(literal_column("'english'::regconfig"), query)
+    sq = func.websearch_to_tsquery(literal_column("'simple'::regconfig"), query)
+    return or_(english.op("@@")(eq), simple.op("@@")(sq)), func.greatest(
+        func.ts_rank_cd(english, eq), func.ts_rank_cd(simple, sq)
+    )
+
+
+type _SearchKey = tuple[str, UUID | int]
+
+
+async def _rank_search(
+    connection: AsyncConnection,
+    lexical: Sequence[Select[tuple[object, ...]]],
+    semantic: Sequence[Select[tuple[object, ...]]],
+) -> tuple[list[_SearchKey], int, int]:
+    rankings: list[list[_SearchKey]] = []
+    for queries, descending in ((lexical, True), (semantic, False)):
+        if not queries:
+            rankings.append([])
+            continue
+        candidates = union_all(*queries).subquery()
+        ordering = candidates.c.rank.desc() if descending else candidates.c.rank.asc()
+        rows = await connection.execute(
+            select(candidates)
+            .order_by(
+                ordering,
+                candidates.c.stored_at.desc(),
+                candidates.c.store,
+                candidates.c.id,
+            )
+            .limit(SEARCH_CANDIDATES)
+        )
+        rankings.append([(row["store"], row["id"]) for row in rows.mappings()])
+    scores: dict[_SearchKey, float] = {}
+    for ranking in rankings:
+        for rank, identity in enumerate(ranking, 1):
+            scores[identity] = scores.get(identity, 0) + 1 / (FUSION_K + rank)
+    ordered = sorted(scores, key=lambda item: (-scores[item], *item))
+    return ordered, len(rankings[0]), len(rankings[1])
+
+
 async def search(
     connection: AsyncConnection,
     value: SearchInput,
@@ -965,15 +1043,7 @@ async def search(
         stored_at = (
             table.c.received_at if store == "source_record" else table.c.created_at
         )
-        english = func.to_tsvector(literal_column("'english'::regconfig"), table.c.text)
-        simple = func.to_tsvector(literal_column("'simple'::regconfig"), table.c.text)
-        eq = func.websearch_to_tsquery(
-            literal_column("'english'::regconfig"), value.query
-        )
-        sq = func.websearch_to_tsquery(
-            literal_column("'simple'::regconfig"), value.query
-        )
-        rank = func.greatest(func.ts_rank_cd(english, eq), func.ts_rank_cd(simple, sq))
+        keyword, rank = _keyword(table.c.text, value.query)
         lexical.append(
             cast(
                 Select[tuple[object, ...]],
@@ -982,7 +1052,7 @@ async def search(
                     literal(store).label("store"),
                     stored_at.label("stored_at"),
                     rank.label("rank"),
-                ).where(condition, or_(english.op("@@")(eq), simple.op("@@")(sq))),
+                ).where(condition, keyword),
             )
         )
         eligible = and_(condition, embedding_text(store))
@@ -1005,38 +1075,13 @@ async def search(
             )
             or 0
         )
-    rankings: list[list[RecordReference]] = []
-    for queries, descending in ((lexical, True), (semantic, False)):
-        if not queries:
-            rankings.append([])
-            continue
-        candidates = union_all(*queries).subquery()
-        ordering = candidates.c.rank.desc() if descending else candidates.c.rank.asc()
-        rows = (
-            (
-                await connection.execute(
-                    select(candidates)
-                    .order_by(
-                        ordering,
-                        candidates.c.stored_at.desc(),
-                        candidates.c.store,
-                        candidates.c.id,
-                    )
-                    .limit(SEARCH_CANDIDATES)
-                )
-            )
-            .mappings()
-            .all()
-        )
-        rankings.append(
-            [RecordReference(store=row["store"], id=row["id"]) for row in rows]
-        )
-    scores: dict[RecordReference, float] = {}
-    for ranking in rankings:
-        for rank, identity in enumerate(ranking, 1):
-            scores[identity] = scores.get(identity, 0) + 1 / (FUSION_K + rank)
-    ordered = sorted(scores, key=lambda item: (-scores[item], item.store, item.id))
-    selected = ordered[: value.limit]
+    ordered, lexical_count, semantic_count = await _rank_search(
+        connection, lexical, semantic
+    )
+    selected = [
+        RecordReference(store=cast(Store, store), id=cast(UUID, identifier))
+        for store, identifier in ordered[: value.limit]
+    ]
     records: list[Preview] = []
     omitted_bytes = 0
     for identity in selected:
@@ -1047,11 +1092,11 @@ async def search(
         page = SearchResult(
             notice=NOTICE,
             records=(*records, clipped),
-            lexical_candidates=len(rankings[0]),
-            semantic_candidates=len(rankings[1]),
-            candidates=len(scores),
+            lexical_candidates=lexical_count,
+            semantic_candidates=semantic_count,
+            candidates=len(ordered),
             returned=len(records) + 1,
-            omitted_limit=max(0, len(scores) - value.limit),
+            omitted_limit=max(0, len(ordered) - value.limit),
             # Account for the count even if all remaining hits fail to fit.
             omitted_bytes=len(selected) - len(records) - 1,
             missing_embeddings=missing,
@@ -1063,11 +1108,106 @@ async def search(
     return SearchResult(
         notice=NOTICE,
         records=tuple(records),
-        lexical_candidates=len(rankings[0]),
-        semantic_candidates=len(rankings[1]),
-        candidates=len(scores),
+        lexical_candidates=lexical_count,
+        semantic_candidates=semantic_count,
+        candidates=len(ordered),
         returned=len(records),
-        omitted_limit=max(0, len(scores) - value.limit),
+        omitted_limit=max(0, len(ordered) - value.limit),
         omitted_bytes=omitted_bytes,
         missing_embeddings=missing,
     )
+
+
+async def search_pair_nodes(
+    connection: AsyncConnection,
+    value: PairSearchInput,
+    vector: Sequence[float],
+    condition: ColumnElement[bool],
+    model: str,
+    size: ResultSize,
+) -> PairSearchResult:
+    node = memory_node.c
+    embedding = validate_embedding(vector)
+    keyword, rank = _keyword(node.match_text, value.query)
+    # Both ranking branches apply the same eligibility predicate before top-k.
+    columns = (
+        node.id,
+        literal("node").label("store"),
+        node.last_position.label("stored_at"),
+    )
+    vector_present = and_(node.embedding_model == model, node.embedding.is_not(None))
+    semantic_scope = and_(condition, nonblank_text(node.match_text))
+    # Inspect coverage first. Vectors only arrive and eligible roots only
+    # disappear during this frozen search, so concurrent indexing cannot certify
+    # candidates which had no vector when they were ranked.
+    missing = int(
+        await connection.scalar(
+            select(func.count())
+            .select_from(memory_node)
+            .where(
+                semantic_scope,
+                or_(
+                    node.embedding_model.is_distinct_from(model),
+                    node.embedding.is_(None),
+                ),
+            )
+        )
+        or 0
+    )
+    ordered, lexical_count, semantic_count = await _rank_search(
+        connection,
+        (
+            cast(
+                Select[tuple[object, ...]],
+                select(*columns, rank.label("rank")).where(condition, keyword),
+            ),
+        ),
+        (
+            cast(
+                Select[tuple[object, ...]],
+                select(
+                    *columns, node.embedding.cosine_distance(embedding).label("rank")
+                ).where(semantic_scope, vector_present),
+            ),
+        ),
+    )
+    ids = [cast(int, identifier) for _, identifier in ordered[: value.limit]]
+    rows = (
+        await connection.execute(
+            select(node.id, node.text, node.level, node.leaf_position).where(
+                node.id.in_(ids), condition
+            )
+        )
+    ).mappings()
+    nodes = {
+        row["id"]: PairSearchCandidate(
+            id=str(row["id"]),
+            text=row["text"],
+            level=row["level"],
+            handle=f"parent:{row['id']}"
+            if row["leaf_position"] is None
+            else f"leaf:{row['leaf_position']}",
+        )
+        for row in rows
+    }
+    result = PairSearchResult(
+        nodes=(),
+        lexical_candidates=lexical_count,
+        semantic_candidates=semantic_count,
+        missing_embeddings=missing,
+    )
+    for identifier in ids:
+        candidate = nodes.get(identifier)
+        if candidate is None:
+            continue
+        proposed = result.model_copy(update={"nodes": (*result.nodes, candidate)})
+        if (
+            max(
+                encoded_size(proposed.model_dump(mode="json")),
+                size(proposed.model_dump(mode="json")),
+            )
+            > 16_384
+        ):
+            break
+        result = proposed
+    return result

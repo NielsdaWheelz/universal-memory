@@ -330,13 +330,13 @@ class MemoryStore:
         cutoff: int | None = None,
         *,
         role_revision: str = "",
-        similarity: float = tree.PAIR_SIMILARITY,
+        select_role_revision: str = "",
     ) -> tree.WorkBatch | None:
         return await tree.next_compaction(
             connection,
             cutoff,
             role_revision=role_revision,
-            similarity=similarity,
+            select_role_revision=select_role_revision,
             view_size=self._view_size,
         )
 

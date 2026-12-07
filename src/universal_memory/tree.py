@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import (
     BigInteger,
+    Text,
     and_,
     delete,
     exists,
@@ -18,6 +19,7 @@ from sqlalchemy import (
     select,
     update,
 )
+from sqlalchemy import cast as sql_cast
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -62,9 +64,11 @@ from .policy import (
     MemoryError,
     bounded_text,
     canonical_json,
+    encoded_size,
     utf8_size,
     validate_embedding,
 )
+from .retrieval import ResultSize, preceding_speech, search_pair_nodes
 from .schema import (
     memory_compaction_work,
     memory_leaf,
@@ -72,19 +76,20 @@ from .schema import (
     memory_node,
     memory_node_child,
     memory_state,
+    nonblank_text,
     source_conversation,
     source_record,
 )
+from .types import PairSearchInput, PairSearchResult, RecordReference
 
-# Candidate calibration is separate from historical archive search.
-PAIR_SIMILARITY = 0.64
+_PAIR_SEARCH_LIMIT = 8
 _WORK_LEASE_SECONDS = 360
 
 
 @dataclass(frozen=True, slots=True)
 class WorkTask:
     work_id: int
-    kind: Literal["leaf", "merge"]
+    kind: Literal["leaf", "select", "merge"]
     source: str
     children: tuple[GraphNode, ...]
     context: str
@@ -342,64 +347,375 @@ async def _unconsumed(connection: AsyncConnection, ids: Sequence[int]) -> bool:
     )
 
 
-async def _best_partner(
-    connection: AsyncConnection, anchor_id: int, cutoff: int, similarity: float
-) -> RowMapping | None:
-    anchor = memory_node.alias("anchor")
-    distance = memory_node.c.embedding.cosine_distance(anchor.c.embedding)
-    return (
-        (
-            await connection.execute(
-                select(memory_node)
-                .select_from(memory_node.join(anchor, anchor.c.id == anchor_id))
-                .where(
-                    memory_node.c.level == anchor.c.level,
-                    memory_node.c.offer_order < anchor.c.offer_order,
-                    memory_node.c.embedding_model == anchor.c.embedding_model,
-                    memory_node.c.last_position < cutoff,
-                    ~exists(
-                        select(memory_node_child.c.child_id).where(
-                            memory_node_child.c.child_id == memory_node.c.id
-                        )
-                    ),
-                    distance <= 1 - similarity,
-                )
-                .order_by(distance, memory_node.c.first_position, memory_node.c.id)
-                .limit(1)
+def _eligible(anchor: GraphNode, cutoff: int):
+    return and_(
+        memory_node.c.id < anchor.id,
+        memory_node.c.level == anchor.level,
+        memory_node.c.last_position < cutoff,
+        ~exists(
+            select(memory_node_child.c.child_id).where(
+                memory_node_child.c.child_id == memory_node.c.id
             )
-        )
-        .mappings()
-        .one_or_none()
-    )
-
-
-async def _merge_packet(
-    connection: AsyncConnection, row: RowMapping, cutoff: int, similarity: float
-) -> tuple[tuple[GraphNode, ...], str] | None:
-    anchor_id = cast(int, row["node_id"])
-    if not await _unconsumed(connection, (anchor_id,)):
-        return None
-    partner = await _best_partner(connection, anchor_id, cutoff, similarity)
-    if partner is None:
-        return None
-    anchor = (
-        (
-            await connection.execute(
-                select(memory_node).where(memory_node.c.id == anchor_id)
-            )
-        )
-        .mappings()
-        .one()
-    )
-    children = sorted(
-        (anchor, partner), key=lambda node: (node["first_position"], node["id"])
-    )
-    return (
-        tuple(graph_entry(node) for node in children),
-        "\n".join(
-            cast(str, node["match_text"]) for node in children if node["match_text"]
         ),
     )
+
+
+def _selection_digest(packet: Mapping[str, object]) -> str:
+    return _digest(
+        {
+            key: value
+            for key, value in packet.items()
+            if key not in ("reads", "waiting_model")
+        }
+    )
+
+
+def _task_digest(packet: Mapping[str, object]) -> str:
+    return (
+        _selection_digest(packet)
+        if packet.get("phase") == "select"
+        else _digest(packet)
+    )
+
+
+async def _thread_context(
+    connection: AsyncConnection, anchor: GraphNode, cutoff: int
+) -> str:
+    origin = await connection.scalar(
+        select(memory_leaf.c.source_record_id).where(
+            memory_leaf.c.position == anchor.last_position
+        )
+    )
+    if origin is None:
+        return ""
+    preceding = await preceding_speech(
+        connection,
+        RecordReference(store="source_record", id=origin),
+        min(cutoff, anchor.last_position + 1),
+    )
+    return "\n".join(
+        canonical_json(
+            {
+                "role": row.role,
+                "provider": row.provenance.provider,
+                "occurred_at": row.provenance.occurred_at.isoformat()
+                if row.provenance.occurred_at
+                else None,
+                "part": row.part,
+                "part_count": row.part_count,
+                "text": row.text,
+                "clipped": row.clipped,
+            }
+        )
+        for row in preceding
+    )
+
+
+async def _stage_selection(
+    connection: AsyncConnection,
+    row: RowMapping,
+    *,
+    cutoff: int,
+    role_revision: str,
+    now: datetime,
+) -> WorkTask | None:
+    work_id = cast(int, row["id"])
+    anchor_id = cast(int, row["node_id"])
+    anchor = await graph_node(connection, anchor_id, cutoff=cutoff, revision=anchor_id)
+    if anchor is None:
+        raise MemoryError("source_conflict")
+    packet = cast(dict[str, object] | None, row["packet"])
+    same_input = (
+        packet is not None
+        and packet["phase"] == "select"
+        and packet["role_revision"] == role_revision
+    )
+    if same_input and packet is not None:
+        cutoff = min(cutoff, int(cast(str, packet["cutoff"])))
+    eligible = _eligible(anchor, cutoff)
+    available = await _unconsumed(connection, (anchor_id,))
+    if not available or not await connection.scalar(
+        select(exists(select(memory_node.c.id).where(eligible)))
+    ):
+        await _change_work(
+            connection,
+            work_id,
+            state="done",
+            claim=None,
+            error=None,
+            packet={
+                "phase": "structural",
+                "cutoff": str(cutoff),
+                "reason": "empty" if available else "consumed",
+            },
+        )
+        return None
+    attempts = cast(int, row["attempts"]) if same_input else 0
+    diagnostic = cast(str | None, row["error"]) if same_input else None
+    if same_input and packet is not None:
+        model = packet.get("waiting_model")
+        if model and await connection.scalar(
+            select(
+                exists(
+                    select(memory_node.c.id).where(
+                        eligible,
+                        nonblank_text(memory_node.c.match_text),
+                        or_(
+                            memory_node.c.embedding.is_(None),
+                            memory_node.c.embedding_model.is_distinct_from(model),
+                        ),
+                    )
+                )
+            )
+        ):
+            await _change_work(
+                connection,
+                work_id,
+                due=now + timedelta(seconds=COMPACTION_RETRY_SECONDS),
+            )
+            return None
+        if int(cast(str, packet["cutoff"])) != cutoff:
+            same_input = False
+    if not same_input or packet is None:
+        packet = {
+            "phase": "select",
+            "source": anchor.text,
+            "children": [str(anchor.id)],
+            "context": await _thread_context(connection, anchor, cutoff),
+            "context_through": str(anchor.last_position + 1),
+            "source_through": str(anchor.last_position + 1),
+            "cutoff": str(cutoff),
+            "role_revision": role_revision,
+        }
+        attempts = 0
+        diagnostic = None
+    packet.pop("waiting_model", None)
+    packet["reads"] = []
+    claim = uuid4()
+    await _change_work(
+        connection,
+        work_id,
+        claim=claim,
+        due=_lease(now),
+        packet=packet,
+        attempts=attempts,
+        error=diagnostic,
+    )
+    return WorkTask(
+        work_id,
+        "select",
+        anchor.text,
+        (anchor,),
+        cast(str, packet["context"]),
+        int(cast(str, packet["context_through"])),
+        _selection_digest(packet),
+        claim,
+        attempts,
+        diagnostic,
+    )
+
+
+async def search_pair(
+    connection: AsyncConnection,
+    work_id: int,
+    claim: UUID,
+    value: PairSearchInput,
+    vector: Sequence[float],
+    *,
+    model: str,
+    result_size: ResultSize = encoded_size,
+) -> PairSearchResult:
+    row = await _work_row(connection, work_id)
+    packet = cast(dict[str, object] | None, row["packet"])
+    if (
+        row["kind"] != "pair"
+        or row["state"] != "pending"
+        or row["claim"] != claim
+        or row["due"] <= datetime.now(UTC)
+        or packet is None
+        or packet.get("phase") != "select"
+        or not model
+    ):
+        raise MemoryError("stale_checkpoint")
+    anchor_id = cast(int, row["node_id"])
+    cutoff = int(cast(str, packet["cutoff"]))
+    anchor = await graph_node(connection, anchor_id, cutoff=cutoff, revision=anchor_id)
+    if anchor is None or not await _unconsumed(connection, (anchor_id,)):
+        raise MemoryError("stale_checkpoint")
+    reads = cast(list[dict[str, object]], packet["reads"])
+    if len(reads) >= _PAIR_SEARCH_LIMIT:
+        raise MemoryError("invalid_input")
+    result = await search_pair_nodes(
+        connection,
+        value,
+        vector,
+        _eligible(anchor, cutoff),
+        model,
+        result_size,
+    )
+    reads.append(
+        {
+            "query_sha256": _digest(value.model_dump()),
+            "ids": [node.id for node in result.nodes],
+            "missing": result.missing_embeddings,
+            "model": model,
+        }
+    )
+    await _change_work(connection, work_id, packet=packet)
+    return result
+
+
+async def _merge_input(
+    connection: AsyncConnection,
+    children: tuple[GraphNode, ...],
+    *,
+    cutoff: int,
+    ready: int,
+    role_revision: str,
+    view_size: ViewSize,
+    decision: object,
+) -> dict[str, object]:
+    source = "\n".join(node.text for node in children)
+    source_through = max(node.last_position for node in children) + 1
+    context_through = min(source_through, ready)
+    copying = utf8_size(source) <= NODE_HARD_BYTES
+    match_text = ""
+    if copying:
+        matches = (
+            await connection.scalars(
+                select(memory_node.c.match_text)
+                .where(
+                    memory_node.c.id.in_(node.id for node in children),
+                    memory_node.c.match_text != "",
+                )
+                .order_by(memory_node.c.first_position, memory_node.c.id)
+            )
+        ).all()
+        match_text = "\n".join(matches)
+        if utf8_size(match_text) > NODE_HARD_BYTES:
+            raise MemoryError("source_conflict")
+    return {
+        "phase": "merge",
+        "source": source,
+        "match_text": match_text,
+        "children": [str(node.id) for node in children],
+        "context": ""
+        if copying
+        else await compaction_context(connection, context_through, view_size),
+        "context_through": str(context_through),
+        "source_through": str(source_through),
+        "cutoff": str(cutoff),
+        "role_revision": role_revision,
+        "decision": decision,
+    }
+
+
+async def complete_pair_choice(
+    connection: AsyncConnection,
+    task: WorkTask,
+    partner_id: int | None,
+    *,
+    merge_role_revision: str,
+    view_size: ViewSize = utf8_size,
+) -> Literal["selected", "abstained", "stale"]:
+    if task.kind != "select" or (
+        partner_id is not None and type(partner_id) is not int
+    ):
+        raise MemoryError("invalid_input")
+    row = await _work_row(connection, task.work_id)
+    packet = cast(dict[str, object] | None, row["packet"])
+    partner = None if partner_id is None else str(partner_id)
+    if packet is not None:
+        decision = cast(dict[str, object] | None, packet.get("decision"))
+        if (
+            decision
+            and decision["claim"] == str(task.claim)
+            and decision["input_digest"] == task.input_digest
+        ):
+            if decision["partner"] != partner:
+                raise MemoryError("invalid_input")
+            return "abstained" if partner is None else "selected"
+    if (
+        row["kind"] != "pair"
+        or row["state"] != "pending"
+        or row["claim"] != task.claim
+        or packet is None
+        or packet.get("phase") != "select"
+        or _selection_digest(packet) != task.input_digest
+    ):
+        return "stale"
+    reads = cast(list[dict[str, object]], packet["reads"])
+    if not reads or (
+        partner is not None
+        and not any(partner in cast(list[str], item["ids"]) for item in reads)
+    ):
+        raise MemoryError("invalid_input")
+    if partner is None and all(item["missing"] != 0 for item in reads):
+        raise MemoryError("pair_search_pending_index")
+    cutoff = int(cast(str, packet["cutoff"]))
+    anchor_id = cast(int, row["node_id"])
+    anchor = await graph_node(connection, anchor_id, cutoff=cutoff, revision=anchor_id)
+    if anchor is None:
+        raise MemoryError("source_conflict")
+    chosen = None
+    if partner_id is not None:
+        chosen = await graph_node(
+            connection, partner_id, cutoff=cutoff, revision=anchor_id
+        )
+        if chosen is None or chosen.level != anchor.level or chosen.id >= anchor.id:
+            raise MemoryError("invalid_input")
+    roots = (anchor.id,) if chosen is None else (anchor.id, chosen.id)
+    if not await _unconsumed(connection, roots):
+        await _change_work(
+            connection,
+            task.work_id,
+            packet=None,
+            claim=None,
+            error=None,
+            attempts=0,
+            due=datetime.now(UTC),
+        )
+        return "stale"
+    decision = {
+        "partner": partner,
+        "claim": str(task.claim),
+        "input_digest": task.input_digest,
+        "role_revision": packet["role_revision"],
+        "reads": reads,
+    }
+    if chosen is None:
+        await _change_work(
+            connection,
+            task.work_id,
+            packet={"phase": "abstained", "decision": decision},
+            state="done",
+            claim=None,
+            error=None,
+        )
+        return "abstained"
+    children = tuple(
+        sorted((anchor, chosen), key=lambda node: (node.first_position, node.id))
+    )
+    ready = int(await connection.scalar(select(memory_state.c.view_through)) or 0)
+    merge = await _merge_input(
+        connection,
+        children,
+        cutoff=cutoff,
+        ready=ready,
+        role_revision=merge_role_revision,
+        view_size=view_size,
+        decision=decision,
+    )
+    await _change_work(
+        connection,
+        task.work_id,
+        packet=merge,
+        claim=None,
+        attempts=0,
+        error=None,
+        due=datetime.now(UTC),
+    )
+    return "selected"
 
 
 async def _stage_work(
@@ -408,97 +724,79 @@ async def _stage_work(
     *,
     cutoff: int,
     ready: int,
-    similarity: float,
     role_revision: str,
+    select_role_revision: str,
     view_size: ViewSize,
     now: datetime,
 ) -> WorkTask | None:
     id = cast(int, row["id"])
     leaf = row["kind"] == "leaf"
     packet = cast(dict[str, object] | None, row["packet"])
+    children: tuple[GraphNode, ...] = ()
+    if not leaf:
+        if packet is not None and packet.get("phase") == "merge":
+            ids = tuple(int(value) for value in cast(list[str], packet["children"]))
+            if await _unconsumed(connection, ids):
+                nodes = await graph_nodes(
+                    connection, ids, cutoff=cutoff, revision=max(ids)
+                )
+                if len(nodes) != 2:
+                    raise MemoryError("source_conflict")
+                children = tuple(nodes[child] for child in ids)
+            else:
+                await _change_work(
+                    connection,
+                    id,
+                    packet=None,
+                    error=None,
+                    attempts=0,
+                    claim=None,
+                    due=now,
+                )
+                return None
+        else:
+            return await _stage_selection(
+                connection,
+                row,
+                cutoff=cutoff,
+                role_revision=select_role_revision,
+                now=now,
+            )
     attempts = cast(int, row["attempts"])
     diagnostic = cast(str | None, row["error"])
-    children: tuple[GraphNode, ...] = ()
-    if packet is not None and not leaf:
-        ids = tuple(int(value) for value in cast(list[str], packet["children"]))
-        if not await _unconsumed(connection, ids):
-            await _change_work(connection, id, packet=None, error=None, attempts=0)
-            packet = None
-            attempts = 0
-            diagnostic = None
-        else:
-            nodes = await graph_nodes(connection, ids, cutoff=cutoff, revision=max(ids))
-            if len(nodes) != 2:
-                await _change_work(connection, id, due=_lease(now))
-                return None
-            children = tuple(nodes[child] for child in ids)
     if packet is None or packet["role_revision"] != role_revision:
-        if packet is not None:
-            attempts = 0
-            diagnostic = None
-        match_text = ""
+        attempts = 0
+        diagnostic = None
         if leaf:
             position = cast(int, row["leaf_position"])
             original = await _leaf_record(connection, position)
             source = _render_leaf_source(original)
-            match_text = _retained_words(original)
-            context_through = min(position, ready)
-            source_through = position + 1
+            copying = utf8_size(source) <= NODE_HARD_BYTES
+            through = min(position, ready)
+            packet = {
+                "phase": "leaf",
+                "source": source,
+                "match_text": _retained_words(original) if copying else "",
+                "children": cast(list[str], []),
+                "source_through": str(position + 1),
+                "context": ""
+                if copying
+                else await compaction_context(connection, through, view_size),
+                "context_through": str(through),
+                "cutoff": str(cutoff),
+                "role_revision": role_revision,
+            }
         else:
-            if not children:
-                proposal = await _merge_packet(connection, row, cutoff, similarity)
-                if proposal is None:
-                    await _change_work(
-                        connection,
-                        id,
-                        state="done",
-                        claim=None,
-                        error=None,
-                        packet={
-                            "settled": True,
-                            "similarity": str(similarity),
-                            "cutoff": str(cutoff),
-                            "role_revision": role_revision,
-                        },
-                    )
-                    return None
-                children, match_text = proposal
-            else:
-                records = (
-                    (
-                        await connection.execute(
-                            select(memory_node.c.id, memory_node.c.match_text).where(
-                                memory_node.c.id.in_(node.id for node in children)
-                            )
-                        )
-                    )
-                    .tuples()
-                    .all()
-                )
-                matches = dict(records)
-                match_text = "\n".join(
-                    matches[node.id] for node in children if matches[node.id]
-                )
-            source = "\n".join(node.text for node in children)
-            source_through = max(node.last_position for node in children) + 1
-            context_through = min(source_through, ready)
-        # Fitting nodes never spend context I/O or a generative call.
-        copying = utf8_size(source) <= NODE_HARD_BYTES
-        if copying and utf8_size(match_text) > NODE_HARD_BYTES:
-            raise MemoryError("source_conflict")
-        packet = {
-            "source": source,
-            "match_text": match_text if copying else "",
-            "children": [str(node.id) for node in children],
-            "context": ""
-            if copying
-            else await compaction_context(connection, context_through, view_size),
-            "context_through": str(context_through),
-            "source_through": str(source_through),
-            "cutoff": str(cutoff),
-            "similarity": str(similarity),
-            "role_revision": role_revision,
-        }
+            assert packet is not None
+            packet = await _merge_input(
+                connection,
+                children,
+                cutoff=int(cast(str, packet["cutoff"])),
+                ready=int(cast(str, packet["context_through"])),
+                role_revision=role_revision,
+                view_size=view_size,
+                decision=packet["decision"],
+            )
     claim = uuid4()
     await _change_work(
         connection,
@@ -528,10 +826,10 @@ async def next_compaction(
     cutoff: int | None = None,
     *,
     role_revision: str = "",
-    similarity: float = PAIR_SIMILARITY,
+    select_role_revision: str = "",
     view_size: ViewSize = utf8_size,
 ) -> WorkBatch | None:
-    if not connection.in_transaction() or not -1 <= similarity <= 1:
+    if not connection.in_transaction():
         raise MemoryError("invalid_input")
     state = (await connection.execute(select(memory_state))).mappings().one()
     bound = _bound(cast(int, state["leaf_count"]), cutoff)
@@ -563,14 +861,14 @@ async def next_compaction(
             row,
             cutoff=bound,
             ready=min(bound, cast(int, state["view_through"])),
-            similarity=similarity,
+            select_role_revision=select_role_revision,
             role_revision=role_revision,
             view_size=view_size,
             now=now,
         )
         if task is None:
             progressed = True
-        elif utf8_size(task.source) <= NODE_HARD_BYTES:
+        elif task.kind != "select" and utf8_size(task.source) <= NODE_HARD_BYTES:
             copies.append(task)
         else:
             return WorkBatch((task,), tuple(copies), progressed)
@@ -615,13 +913,10 @@ async def _store_node(
                 for side, child in enumerate(children)
             ],
         )
-    await connection.execute(
-        insert(memory_compaction_work).values(
-            kind="embedding" if match_text else "pair",
-            node_id=node.id,
-            state="pending" if match_text else "done",
-        )
-    )
+    work = [{"kind": "pair", "node_id": node.id}]
+    if match_text:
+        work.append({"kind": "embedding", "node_id": node.id})
+    await connection.execute(insert(memory_compaction_work), work)
     return node
 
 
@@ -630,7 +925,11 @@ async def complete_compaction(
 ) -> tuple[GraphNode, ...]:
     expected = {task.work_id for task in batch.tasks}
     tasks = (*batch.copies, *batch.tasks)
-    if set(results) != expected or len({task.work_id for task in tasks}) != len(tasks):
+    if (
+        set(results) != expected
+        or len({task.work_id for task in tasks}) != len(tasks)
+        or any(task.kind == "select" for task in tasks)
+    ):
         raise MemoryError("invalid_input")
     # Read/lock work before taking the admission lock. Preparation takes a
     # work lock but ordinarily does not lock archive state.
@@ -737,11 +1036,16 @@ async def _defer_work(
         row["state"] != "pending"
         or row["claim"] != claim
         or packet is None
-        or _digest(packet) != digest
+        or _task_digest(packet) != digest
     ):
         return False
     if not 0 <= defer_seconds <= 86400:
         raise MemoryError("invalid_input")
+    if code == "pair_search_pending_index" and packet.get("phase") == "select":
+        reads = cast(list[dict[str, object]], packet["reads"])
+        if reads:
+            packet["waiting_model"] = reads[-1]["model"]
+        charge = False
     attempts = cast(int, row["attempts"]) + int(charge)
     await _change_work(
         connection,
@@ -749,6 +1053,7 @@ async def _defer_work(
         state="failed" if permanent or attempts >= COMPACTION_CALLS else "pending",
         attempts=attempts,
         error=bounded_text(code, 240),
+        packet=packet,
         due=datetime.now(UTC) + timedelta(seconds=defer_seconds),
         claim=None,
     )
@@ -787,7 +1092,7 @@ async def retry_compression(connection: AsyncConnection, work_id: int) -> bool:
     if row["state"] != "failed":
         return False
     packet = cast(dict[str, object] | None, row["packet"])
-    if row["kind"] == "pair" and packet is not None:
+    if row["kind"] == "pair" and packet is not None and packet.get("phase") == "merge":
         children = tuple(int(value) for value in cast(list[str], packet["children"]))
         if not await _unconsumed(connection, children):
             packet = None
@@ -804,33 +1109,20 @@ async def retry_compression(connection: AsyncConnection, work_id: int) -> bool:
     return True
 
 
-async def _offer_node(
+async def _store_embedding(
     connection: AsyncConnection,
     work_id: int,
     node_id: int,
     model: str,
     vector: list[float],
 ) -> None:
-    # Offer count is advanced inside the same state-locked transaction as the
-    # vector, readiness, and pairing job. Completion order is readiness order.
-    order = await connection.scalar(
-        update(memory_state)
-        .where(memory_state.c.id == 1)
-        .values(offer_count=memory_state.c.offer_count + 1)
-        .returning(memory_state.c.offer_count)
-    )
-    if order is None:
-        raise MemoryError("source_conflict")
     changed = await connection.execute(
         update(memory_node)
-        .where(memory_node.c.id == node_id, memory_node.c.offer_order.is_(None))
-        .values(offer_order=order, embedding_model=model, embedding=vector)
+        .where(memory_node.c.id == node_id, memory_node.c.embedding.is_(None))
+        .values(embedding_model=model, embedding=vector)
     )
     if changed.rowcount != 1:
         raise MemoryError("source_conflict")
-    await connection.execute(
-        insert(memory_compaction_work).values(kind="pair", node_id=node_id)
-    )
     await _change_work(
         connection,
         work_id,
@@ -928,7 +1220,7 @@ async def next_node_embeddings(
             if raw is not None:
                 value = raw[0] if raw[0] is not None else raw[1]
                 if value is not None:
-                    await _offer_node(
+                    await _store_embedding(
                         connection,
                         work_id,
                         node_id,
@@ -970,7 +1262,7 @@ async def complete_node_embeddings(
             or _digest(packet) != task.input_digest
         ):
             continue
-        await _offer_node(
+        await _store_embedding(
             connection,
             task.work_id,
             int(cast(str, packet["node"])),
@@ -1088,7 +1380,11 @@ async def verify_pairing(connection: AsyncConnection, cutoff: int) -> dict[str, 
             exists(
                 select(work.c.id)
                 .outerjoin(node, node.c.id == work.c.node_id)
-                .where(_work_at_cutoff(bound), work.c.state != "done")
+                .where(
+                    _work_at_cutoff(bound),
+                    work.c.kind != "embedding",
+                    work.c.state != "done",
+                )
             )
         )
     )
@@ -1107,6 +1403,27 @@ async def verify_pairing(connection: AsyncConnection, cutoff: int) -> dict[str, 
     child_b = edge.alias("child_b")
     left = child.alias("left_node")
     right = child.alias("right_node")
+    selected = work.alias("selected_pair")
+    partner = selected.c.packet["decision"]["partner"].astext
+    valid_parent_receipt = exists(
+        select(selected.c.id).where(
+            selected.c.kind == "pair",
+            selected.c.state == "done",
+            selected.c.result_node_id == node.c.id,
+            selected.c.packet["phase"].astext == "merge",
+            selected.c.packet["decision"]["input_digest"].astext.is_not(None),
+            or_(
+                and_(
+                    selected.c.node_id == left.c.id,
+                    partner == sql_cast(right.c.id, Text),
+                ),
+                and_(
+                    selected.c.node_id == right.c.id,
+                    partner == sql_cast(left.c.id, Text),
+                ),
+            ),
+        )
+    ).correlate(node, left, right)
     invalid = await connection.scalar(
         select(
             exists(
@@ -1142,6 +1459,7 @@ async def verify_pairing(connection: AsyncConnection, cutoff: int) -> dict[str, 
                                     left.c.last_position, right.c.last_position
                                 ),
                                 left.c.first_position > right.c.first_position,
+                                ~valid_parent_receipt,
                             ),
                         ),
                         ~exists(
@@ -1149,9 +1467,20 @@ async def verify_pairing(connection: AsyncConnection, cutoff: int) -> dict[str, 
                                 work.c.kind == "pair",
                                 work.c.node_id == node.c.id,
                                 work.c.state == "done",
+                                or_(
+                                    and_(
+                                        work.c.result_node_id.is_not(None),
+                                        work.c.packet["phase"].astext == "merge",
+                                    ),
+                                    and_(
+                                        work.c.result_node_id.is_(None),
+                                        work.c.packet["phase"].astext.in_(
+                                            ("abstained", "structural")
+                                        ),
+                                    ),
+                                ),
                             )
                         ),
-                        and_(node.c.match_text != "", node.c.offer_order.is_(None)),
                     ),
                 )
             )
@@ -1183,5 +1512,10 @@ async def rebuild(connection: AsyncConnection) -> None:
     await connection.execute(
         update(memory_state)
         .where(memory_state.c.id == 1)
-        .values(view_through=0, leaf_scheduled_through=0, offer_count=0)
+        .values(
+            view_through=0,
+            leaf_scheduled_through=0,
+            rebuild_declaration_sha256=None,
+            rebuild_policy_sha256=None,
+        )
     )

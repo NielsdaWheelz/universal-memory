@@ -262,7 +262,6 @@ memory_node = Table(
     Column("match_text", Text, nullable=False),
     Column("embedding", vector),
     Column("embedding_model", Text),
-    Column("offer_order", BigInteger, unique=True),
     CheckConstraint(
         "level BETWEEN 0 AND 62 AND first_position >= 0 "
         "AND first_position <= last_position "
@@ -277,10 +276,8 @@ memory_node = Table(
         name="text",
     ),
     CheckConstraint(
-        "(embedding IS NULL AND embedding_model IS NULL AND offer_order IS NULL) OR "
-        "(embedding IS NOT NULL AND embedding_model IS NOT NULL "
-        "AND offer_order IS NOT NULL AND offer_order > 0)",
-        name="offer",
+        "(embedding IS NULL) = (embedding_model IS NULL)",
+        name="embedding_model",
     ),
 )
 memory_node_child = Table(
@@ -333,15 +330,24 @@ memory_state = Table(
     Column(
         "leaf_scheduled_through", BigInteger, nullable=False, server_default=text("0")
     ),
-    Column("offer_count", BigInteger, nullable=False, server_default=text("0")),
+    Column("rebuild_declaration_sha256", Text),
+    Column("rebuild_policy_sha256", Text),
     Column("dream_through", BigInteger, nullable=False, server_default=text("0")),
     Column("last_nightly_attempt_at", DateTime(timezone=True)),
     CheckConstraint("id = 1", name="singleton"),
     CheckConstraint(
         "0 <= view_through AND view_through <= leaf_scheduled_through AND "
-        "leaf_scheduled_through <= leaf_count AND offer_count >= 0 AND "
+        "leaf_scheduled_through <= leaf_count AND "
         "0 <= dream_through AND dream_through <= leaf_count",
         name="progress",
+    ),
+    CheckConstraint(
+        "rebuild_declaration_sha256 ~ '^[0-9a-f]{64}$'", name="rebuild_declaration"
+    ),
+    CheckConstraint("rebuild_policy_sha256 ~ '^[0-9a-f]{64}$'", name="rebuild_policy"),
+    CheckConstraint(
+        "(rebuild_declaration_sha256 IS NULL) = (rebuild_policy_sha256 IS NULL)",
+        name="rebuild_identity",
     ),
 )
 memory_retired_source_record = Table(
@@ -399,7 +405,7 @@ for table in (memory_log, memory_summary, source_record):
             _table=table,
         )
 Index("ix_memory_leaf_source", memory_leaf.c.source_record_id)
-Index("ix_memory_node_level_offer", memory_node.c.level, memory_node.c.offer_order)
+Index("ix_memory_node_level_id", memory_node.c.level, memory_node.c.id)
 Index(
     "ix_memory_compaction_work_due",
     memory_compaction_work.c.kind,

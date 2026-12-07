@@ -968,19 +968,26 @@ class ViewPage(ViewCoverage):
         return self
 
 
-class SearchInput(Closed):
+class PairSearchInput(Closed):
     query: str = Field(min_length=1, max_length=SEARCH_QUERY_CHARACTERS)
+    limit: int = Field(default=10, ge=1, le=20)
+
+    @model_validator(mode="after")
+    def valid_query(self) -> Self:
+        bounded_text(self.query, SEARCH_QUERY_BYTES)
+        return self
+
+
+class SearchInput(PairSearchInput):
     stores: tuple[Store, ...] = Field(
         default=("source_record", "memory_log", "memory_summary"),
         min_length=1,
         max_length=3,
     )
     kinds: tuple[SearchKind, ...] | None = Field(default=None, max_length=10)
-    limit: int = Field(default=10, ge=1, le=20)
 
     @model_validator(mode="after")
-    def valid_query(self) -> Self:
-        bounded_text(self.query, SEARCH_QUERY_BYTES)
+    def unique_filters(self) -> Self:
         if len(set(self.stores)) != len(self.stores) or (
             self.kinds is not None and len(set(self.kinds)) != len(self.kinds)
         ):
@@ -1346,6 +1353,20 @@ class SearchResult(Closed):
     returned: int
     omitted_limit: int
     omitted_bytes: int
+    missing_embeddings: int
+
+
+class PairSearchCandidate(Closed):
+    id: str = Field(min_length=1, max_length=19, pattern=r"^[1-9][0-9]*$")
+    handle: str
+    level: int
+    text: str
+
+
+class PairSearchResult(Closed):
+    nodes: tuple[PairSearchCandidate, ...]
+    lexical_candidates: int
+    semantic_candidates: int
     missing_embeddings: int
 
 

@@ -26,6 +26,8 @@ from universal_memory.types import (
     NoteReceipt,
     OpenInput,
     OpenPage,
+    PairSearchInput,
+    PairSearchResult,
     SearchInput,
     SearchResult,
     ViewInput,
@@ -151,6 +153,22 @@ MEMORY_SEARCH_SPEC = ToolSpec[SearchInput, SearchResult, MemoryToolFailure](
     error_type=MemoryToolFailure,
     effect=ToolEffect.Read,
     limits=ToolLimits(16_384, RESULT_BYTES, 1, 20.0),
+)
+PAIR_SEARCH_SPEC = ToolSpec[PairSearchInput, PairSearchResult, MemoryToolFailure](
+    id=MEMORY_SEARCH_SPEC.id,
+    summary="Search eligible memory nodes for the current pairing decision.",
+    documentation=PromptDocument(
+        "Search by the current evidence and its most specific subject or identifiers. "
+        "Results contain only prior, unpaired, same-level nodes in this decision's "
+        "scope. Use the shown id if the two saved lines belong together. Rephrase "
+        "when the results are weak. Missing embeddings mean retrieval is incomplete. "
+        + NOTICE
+    ),
+    input_type=PairSearchInput,
+    success_type=PairSearchResult,
+    error_type=MemoryToolFailure,
+    effect=ToolEffect.Read,
+    limits=ToolLimits(16_384, 16_384, 1, 20.0),
 )
 MEMORY_OPEN_SPEC = ToolSpec[OpenInput, OpenPage, MemoryToolFailure](
     id=ToolId("memory.open"),
