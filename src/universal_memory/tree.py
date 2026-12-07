@@ -552,11 +552,12 @@ async def search_pair(
         _eligible(anchor, cutoff),
         model,
         result_size,
+        anchor_position=anchor.last_position,
     )
     reads.append(
         {
             "query_sha256": _digest(value.model_dump()),
-            "ids": [node.id for node in result.nodes],
+            "ids": [node.id for node in (*result.recent, *result.nodes)],
             "missing": result.missing_embeddings,
             "model": model,
         }

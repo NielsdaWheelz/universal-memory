@@ -16,6 +16,7 @@ from universal_memory.policy import (
     NOTE_BYTES,
     NOTICE,
     OPEN_NOTICE,
+    PAIR_SEARCH_RESULT_BYTES,
     RESULT_BYTES,
     validate_note,
 )
@@ -160,7 +161,13 @@ PAIR_SEARCH_SPEC = ToolSpec[PairSearchInput, PairSearchResult, MemoryToolFailure
     documentation=PromptDocument(
         "Search by the current evidence and its most specific subject or identifiers. "
         "Results contain only prior, unpaired, same-level nodes in this decision's "
-        "scope. Use the shown id if the two saved lines belong together. Rephrase "
+        "scope. The recent field offers up to two from the anchor's conversation, "
+        "newest first in preceding source order. For a parent this refers to its "
+        "rightmost original. Other originals in that parent can come from other "
+        "conversations. "
+        "The nodes field contains the ordinary ranked matches. Clipped text "
+        "shows only a prefix of the saved node. Use a shown id if the evidence "
+        "supports pairing. Rephrase "
         "when the results are weak. Missing embeddings mean retrieval is incomplete. "
         + NOTICE
     ),
@@ -168,7 +175,7 @@ PAIR_SEARCH_SPEC = ToolSpec[PairSearchInput, PairSearchResult, MemoryToolFailure
     success_type=PairSearchResult,
     error_type=MemoryToolFailure,
     effect=ToolEffect.Read,
-    limits=ToolLimits(16_384, 16_384, 1, 20.0),
+    limits=ToolLimits(16_384, PAIR_SEARCH_RESULT_BYTES, 1, 20.0),
 )
 MEMORY_OPEN_SPEC = ToolSpec[OpenInput, OpenPage, MemoryToolFailure](
     id=ToolId("memory.open"),

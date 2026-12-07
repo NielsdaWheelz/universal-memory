@@ -1361,9 +1361,11 @@ class PairSearchCandidate(Closed):
     handle: str
     level: int
     text: str
+    clipped: bool = False
 
 
 class PairSearchResult(Closed):
+    recent: tuple[PairSearchCandidate, ...] = Field(max_length=2)
     nodes: tuple[PairSearchCandidate, ...]
     lexical_candidates: int
     semantic_candidates: int
