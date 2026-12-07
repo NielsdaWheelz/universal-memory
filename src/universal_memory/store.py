@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import heapq
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from fractions import Fraction
 from hashlib import blake2s
 from secrets import token_bytes
 from typing import Literal, cast
@@ -15,7 +13,7 @@ from xml.sax.saxutils import escape
 
 from llm_tools import prompt_json_text
 from pydantic import JsonValue
-from sqlalchemy import func, literal, or_, select, text, tuple_, update
+from sqlalchemy import Numeric, func, literal, or_, select, text, tuple_, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from sqlalchemy.sql.elements import ColumnElement
@@ -471,45 +469,56 @@ class MemoryStore:
                 if size(brief(tuple(active.values()))) > MAIN_UPPER_BYTES:
                     break
             roots = tuple(active.values())
-            queue = [
-                (
-                    Fraction(through - row.last_position, row.count // 2),
-                    -row.first_position,
-                    row.id,
-                )
-                for row in roots
-                if row.level
-            ]
-            heapq.heapify(queue)
             view = brief(roots)
-            while queue and size(view) < READY_VIEW_TARGET_BYTES:
-                _, _, parent_id = heapq.heappop(queue)
-                parent = active.pop(parent_id)
-                children = await tree.graph_children(
-                    connection, parent_id, cutoff=through, revision=revision
+            if any(row.level for row in roots) and size(view) < READY_VIEW_TARGET_BYTES:
+                # Expanding reverses the fold priority. Every ancestor is newer
+                # or equally recent and at least twice as large as its child.
+                # Ordering eligible parents by that priority is topological.
+                columns = memory_node.c
+                priority = (through - columns.last_position) * func.power(
+                    literal(2).cast(Numeric), 62 - columns.level
                 )
-                if len(children) != 2:
-                    raise MemoryError("unavailable")
-                for child in children:
-                    active[child.id] = child
-                proposed = brief(tuple(active.values()))
-                if size(proposed) > READY_VIEW_TARGET_BYTES:
-                    del active[children[0].id], active[children[1].id]
-                    active[parent_id] = parent
-                    break
-                view = proposed
-                for child in children:
-                    if child.level:
-                        heapq.heappush(
-                            queue,
-                            (
-                                Fraction(
-                                    through - child.last_position, child.count // 2
-                                ),
-                                -child.first_position,
-                                child.id,
-                            ),
+                expansion = (
+                    select(columns.id)
+                    .where(
+                        columns.level > 0,
+                        columns.last_position < through,
+                        columns.id <= revision,
+                    )
+                    .order_by(
+                        priority, columns.first_position.desc(), columns.id.desc()
+                    )
+                )
+                async with connection.stream_scalars(expansion) as parents:
+                    async for batch in parents.partitions(64):
+                        edges = await tree.graph_edges(connection, parents=batch)
+                        children = await tree.graph_nodes(
+                            connection,
+                            [child for group in edges.values() for child in group],
+                            cutoff=through,
+                            revision=revision,
                         )
+                        for parent_id in batch:
+                            group = edges.get(parent_id, ())
+                            if (
+                                parent_id not in active
+                                or len(group) != 2
+                                or any(child not in children for child in group)
+                            ):
+                                raise MemoryError("unavailable")
+                            parent = active.pop(parent_id)
+                            for child in group:
+                                active[child] = children[child]
+                            proposed = brief(tuple(active.values()))
+                            if size(proposed) > READY_VIEW_TARGET_BYTES:
+                                for child in group:
+                                    del active[child]
+                                active[parent_id] = parent
+                                break
+                            view = proposed
+                        else:
+                            continue
+                        break
 
             if size(view) > MAIN_UPPER_BYTES:
                 # Keep the largest suffix that fits both surfaces.
@@ -604,7 +613,13 @@ class MemoryStore:
         batch: dict[int, tree.GraphNode] = {}
         async with self._read() as db:
             current = await self._cutoff(db, cutoff)
-            if b.admitted_through > current:
+            if b.admitted_through > current or (
+                cursor
+                and b.revision
+                and not await db.scalar(
+                    select(memory_node.c.id).where(memory_node.c.id == b.revision)
+                )
+            ):
                 raise MemoryError("stale_view")
             while stop < length:
                 if full and stop < len(snapshot.full_ids):
