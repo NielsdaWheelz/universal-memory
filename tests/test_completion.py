@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -22,16 +23,18 @@ from universal_memory import (
     SearchInput,
     Submission,
     normalize_event,
+    tree,
 )
 from universal_memory.policy import (
     ARCHIVE_GENERATION,
+    EMBEDDING_DIMENSIONS,
     NODE_HARD_BYTES,
     RESULT_BYTES,
     TOOL_OMISSION_MARKER,
     encoded_size,
 )
 from universal_memory.schema import install_guards, memory_state, metadata
-from universal_memory.types import Occurrence
+from universal_memory.types import Occurrence, PairSearchInput
 
 
 @unittest.skipUnless(
@@ -207,12 +210,39 @@ class Completion(unittest.IsolatedAsyncioTestCase):
                 now + timedelta(hours=1),
                 expected_capture_generation=late.capture_generation,
             )
+        vector = [1.0] + [0.0] * (EMBEDDING_DIMENSIONS - 1)
+        embedding_model = "fixture"
         while True:
             async with self.engine.begin() as connection:
+                embeddings = await tree.next_node_embeddings(
+                    connection, model=embedding_model
+                )
+                await tree.complete_node_embeddings(
+                    connection, embeddings.tasks, [vector] * len(embeddings.tasks)
+                )
                 batch = await self.store.next_compaction(connection)
-            if batch is None:
-                break
-            async with self.engine.begin() as connection:
+                if batch is None:
+                    break
+                if batch.tasks and batch.tasks[0].kind == "select":
+                    (task,) = batch.tasks
+                    result = await tree.search_pair(
+                        connection,
+                        task.work_id,
+                        task.claim,
+                        PairSearchInput(query="project discussion and output"),
+                        vector,
+                        model=embedding_model,
+                    )
+                    self.assertEqual(result.missing_embeddings, 0)
+                    self.assertTrue(result.nodes)
+                    # Abstention keeps each original reachable through its own node.
+                    self.assertEqual(
+                        await tree.complete_pair_choice(
+                            connection, task, None, merge_role_revision=""
+                        ),
+                        "abstained",
+                    )
+                    batch = replace(batch, tasks=())
                 await self.store.complete_compaction(
                     connection,
                     batch,
@@ -272,9 +302,7 @@ class Completion(unittest.IsolatedAsyncioTestCase):
                 len(raw_tool_text) - len(tool.text) + len(TOOL_OMISSION_MARKER),
             )
 
-        found = await self.store.search(
-            SearchInput(query="cobalt"), [1.0] + [0.0] * 1535
-        )
+        found = await self.store.search(SearchInput(query="cobalt"), vector)
         self.assertGreater(found.lexical_candidates, 0)
         opened = await self.store.open(
             OpenInput(identities=(found.records[0].reference,))
