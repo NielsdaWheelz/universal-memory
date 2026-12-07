@@ -68,7 +68,12 @@ from .policy import (
     utf8_size,
     validate_embedding,
 )
-from .retrieval import ResultSize, preceding_speech, search_pair_nodes
+from .retrieval import (
+    ResultSize,
+    pair_embedding_parked,
+    preceding_speech,
+    search_pair_nodes,
+)
 from .schema import (
     memory_compaction_work,
     memory_leaf,
@@ -83,7 +88,7 @@ from .schema import (
 from .types import PairSearchInput, PairSearchResult, RecordReference
 
 _PAIR_SEARCH_LIMIT = 8
-_WORK_LEASE_SECONDS = 360
+WORK_LEASE_SECONDS = 360
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,7 +144,7 @@ def _digest(packet: Mapping[str, object]) -> str:
 
 
 def _lease(now: datetime) -> datetime:
-    return now + timedelta(seconds=_WORK_LEASE_SECONDS)
+    return now + timedelta(seconds=WORK_LEASE_SECONDS)
 
 
 def _bound(total: int, cutoff: int | None) -> int:
@@ -379,6 +384,20 @@ def _task_digest(packet: Mapping[str, object]) -> str:
     )
 
 
+def _claimed_packet(
+    row: RowMapping, claim: UUID, digest: str
+) -> dict[str, object] | None:
+    packet = cast(dict[str, object] | None, row["packet"])
+    if (
+        row["state"] == "pending"
+        and row["claim"] == claim
+        and packet is not None
+        and _task_digest(packet) == digest
+    ):
+        return packet
+    return None
+
+
 async def _thread_context(
     connection: AsyncConnection, anchor: GraphNode, cutoff: int
 ) -> str:
@@ -460,6 +479,7 @@ async def _stage_selection(
                 exists(
                     select(memory_node.c.id).where(
                         eligible,
+                        ~pair_embedding_parked(),
                         or_(
                             memory_node.c.embedding.is_(None),
                             memory_node.c.embedding_model.is_distinct_from(model),
@@ -558,7 +578,8 @@ async def search_pair(
         {
             "query_sha256": _digest(value.model_dump()),
             "ids": [node.id for node in (*result.recent, *result.nodes)],
-            "missing": result.missing_embeddings,
+            "retryable_missing": result.retryable_missing_embeddings,
+            "parked": result.parked_embeddings,
             "model": model,
         }
     )
@@ -651,7 +672,7 @@ async def complete_pair_choice(
         and not any(partner in cast(list[str], item["ids"]) for item in reads)
     ):
         raise MemoryError("invalid_input")
-    if partner is None and all(item["missing"] != 0 for item in reads):
+    if partner is None and all(item["retryable_missing"] != 0 for item in reads):
         raise MemoryError("pair_search_pending_index")
     cutoff = int(cast(str, packet["cutoff"]))
     anchor_id = cast(int, row["node_id"])
@@ -1032,13 +1053,8 @@ async def _defer_work(
     charge: bool,
     permanent: bool,
 ) -> bool:
-    packet = cast(dict[str, object] | None, row["packet"])
-    if (
-        row["state"] != "pending"
-        or row["claim"] != claim
-        or packet is None
-        or _task_digest(packet) != digest
-    ):
+    packet = _claimed_packet(row, claim, digest)
+    if packet is None:
         return False
     if not 0 <= defer_seconds <= 86400:
         raise MemoryError("invalid_input")
@@ -1086,6 +1102,20 @@ async def park_compaction(
     connection: AsyncConnection, task: WorkTask, code: str
 ) -> None:
     await record_compaction_failure(connection, task, code, permanent=True)
+
+
+async def release_compaction_claim(connection: AsyncConnection, task: WorkTask) -> bool:
+    """Make a provably unsent claim due without changing its staged input."""
+    try:
+        row = await _work_row(connection, task.work_id)
+    except MemoryError as error:
+        if error.code != "not_found":
+            raise
+        return False
+    if _claimed_packet(row, task.claim, task.input_digest) is None:
+        return False
+    await _change_work(connection, task.work_id, claim=None, due=datetime.now(UTC))
+    return True
 
 
 async def retry_compression(connection: AsyncConnection, work_id: int) -> bool:
@@ -1298,23 +1328,79 @@ async def defer_node_embeddings(
     return count
 
 
+def _cutover_embedding_roots(cutoff: int):
+    node = memory_node.c
+    parent = memory_node.alias("index_parent")
+    edge = memory_node_child.c
+    return and_(
+        node.last_position < cutoff,
+        nonblank_text(node.match_text),
+        ~exists(
+            select(edge.parent_id)
+            .join(parent, parent.c.id == edge.parent_id)
+            .where(edge.child_id == node.id, parent.c.last_position < cutoff)
+        ).correlate(memory_node),
+    )
+
+
+async def _cutover_embedding_counts(
+    connection: AsyncConnection, cutoff: int
+) -> dict[str, int]:
+    work = memory_compaction_work.c
+    missing, parked = (
+        (
+            await connection.execute(
+                select(
+                    func.count(),
+                    func.count().filter(work.state == "failed"),
+                )
+                .select_from(
+                    memory_node.outerjoin(
+                        memory_compaction_work,
+                        and_(
+                            work.kind == "embedding", work.node_id == memory_node.c.id
+                        ),
+                    )
+                )
+                .where(
+                    _cutover_embedding_roots(cutoff),
+                    or_(
+                        work.state.is_distinct_from("done"),
+                        memory_node.c.embedding.is_(None),
+                    ),
+                )
+            )
+        )
+        .tuples()
+        .one()
+    )
+    return {"retryable_missing": int(missing - parked), "parked": int(parked)}
+
+
 async def compaction_due(
-    connection: AsyncConnection, cutoff: int | None = None
+    connection: AsyncConnection,
+    cutoff: int | None = None,
+    *,
+    include_embeddings: bool = False,
 ) -> datetime | None:
     state = (await connection.execute(select(memory_state))).mappings().one()
     bound = _bound(cast(int, state["leaf_count"]), cutoff)
     if bound > state["leaf_scheduled_through"]:
         return datetime.now(UTC)
     work = memory_compaction_work
+    scope = and_(work.c.kind != "embedding", _compaction_at_cutoff(bound))
+    if include_embeddings:
+        scope = or_(
+            scope, and_(work.c.kind == "embedding", _cutover_embedding_roots(bound))
+        )
     return cast(
         datetime | None,
         await connection.scalar(
             select(func.min(work.c.due))
             .outerjoin(memory_node, memory_node.c.id == work.c.node_id)
             .where(
-                work.c.kind != "embedding",
                 work.c.state == "pending",
-                _compaction_at_cutoff(bound),
+                scope,
             )
         ),
     )
@@ -1364,6 +1450,7 @@ async def compaction_status(connection: AsyncConnection, cutoff: int | None = No
         "admitted_through": bound,
         "work": counts,
         "failed_jobs": [dict(row) for row in failed],
+        "cutover_embeddings": await _cutover_embedding_counts(connection, bound),
         "next_compaction_at": due.isoformat() if due is not None else None,
     }
 
@@ -1489,6 +1576,11 @@ async def verify_pairing(connection: AsyncConnection, cutoff: int) -> dict[str, 
     )
     if invalid:
         raise MemoryError("source_conflict")
+    embeddings = await _cutover_embedding_counts(connection, bound)
+    if embeddings["parked"]:
+        raise MemoryError("pairing_parked_embeddings")
+    if embeddings["retryable_missing"]:
+        raise MemoryError("pairing_index_pending")
     parents = int(
         await connection.scalar(
             select(func.count())

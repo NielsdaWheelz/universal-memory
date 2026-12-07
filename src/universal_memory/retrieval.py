@@ -12,6 +12,7 @@ from sqlalchemy import (
     BigInteger,
     and_,
     bindparam,
+    exists,
     func,
     literal,
     literal_column,
@@ -49,6 +50,7 @@ from .policy import (
 from .schema import (
     RECORD_TABLES,
     embedding_text,
+    memory_compaction_work,
     memory_leaf,
     memory_log,
     memory_node,
@@ -1184,6 +1186,15 @@ def _reserve_recent(
     return result
 
 
+def pair_embedding_parked() -> ColumnElement[bool]:
+    work = memory_compaction_work.c
+    return exists().where(
+        work.kind == "embedding",
+        work.node_id == memory_node.c.id,
+        work.state == "failed",
+    )
+
+
 async def search_pair_nodes(
     connection: AsyncConnection,
     value: PairSearchInput,
@@ -1205,22 +1216,24 @@ async def search_pair_nodes(
     )
     vector_present = and_(node.embedding_model == model, node.embedding.is_not(None))
     semantic_scope = and_(condition, nonblank_text(node.match_text))
-    # Inspect coverage first. Vectors only arrive and eligible roots only
-    # disappear during this frozen search, so concurrent indexing cannot certify
-    # candidates which had no vector when they were ranked.
-    missing = int(
-        await connection.scalar(
-            select(func.count())
-            .select_from(memory_node)
-            .where(
-                semantic_scope,
-                or_(
-                    node.embedding_model.is_distinct_from(model),
-                    node.embedding.is_(None),
-                ),
+    # Record missing and parked under one snapshot before ranking. A later
+    # repair or requeue cannot change what this search observed.
+    missing, parked = (
+        (
+            await connection.execute(
+                select(func.count(), func.count().filter(pair_embedding_parked()))
+                .select_from(memory_node)
+                .where(
+                    semantic_scope,
+                    or_(
+                        node.embedding_model.is_distinct_from(model),
+                        node.embedding.is_(None),
+                    ),
+                )
             )
         )
-        or 0
+        .tuples()
+        .one()
     )
     ordered, lexical_count, semantic_count = await _rank_search(
         connection,
@@ -1267,7 +1280,8 @@ async def search_pair_nodes(
         nodes=(),
         lexical_candidates=lexical_count,
         semantic_candidates=semantic_count,
-        missing_embeddings=missing,
+        retryable_missing_embeddings=missing - parked,
+        parked_embeddings=parked,
     )
     ranked = tuple(
         nodes[identifier] for identifier in ranked_ids if identifier in nodes

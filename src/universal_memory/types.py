@@ -1369,7 +1369,8 @@ class PairSearchResult(Closed):
     nodes: tuple[PairSearchCandidate, ...]
     lexical_candidates: int
     semantic_candidates: int
-    missing_embeddings: int
+    retryable_missing_embeddings: int = Field(ge=0)
+    parked_embeddings: int = Field(ge=0)
 
 
 class ZoomResult(Closed):

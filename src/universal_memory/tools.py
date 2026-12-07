@@ -168,8 +168,9 @@ PAIR_SEARCH_SPEC = ToolSpec[PairSearchInput, PairSearchResult, MemoryToolFailure
         "The nodes field contains the ordinary ranked matches. Clipped text "
         "shows only a prefix of the saved node. Use a shown id if the evidence "
         "supports pairing. Rephrase "
-        "when the results are weak. Missing embeddings mean retrieval is incomplete. "
-        + NOTICE
+        "when the results are weak. Retryable missing embeddings may delay "
+        "an abstention. Parked entries remain searchable by keyword and recent "
+        "conversation position. The model may abstain with parked coverage. " + NOTICE
     ),
     input_type=PairSearchInput,
     success_type=PairSearchResult,

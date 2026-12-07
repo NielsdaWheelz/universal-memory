@@ -233,7 +233,8 @@ class Completion(unittest.IsolatedAsyncioTestCase):
                         vector,
                         model=embedding_model,
                     )
-                    self.assertEqual(result.missing_embeddings, 0)
+                    self.assertEqual(result.retryable_missing_embeddings, 0)
+                    self.assertEqual(result.parked_embeddings, 0)
                     self.assertTrue(result.recent or result.nodes)
                     # Abstention keeps each original reachable through its own node.
                     self.assertEqual(
