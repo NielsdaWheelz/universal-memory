@@ -291,7 +291,11 @@ async def resolve_baseline(
     observed_at: datetime,
 ) -> ConversationReceipt:
     """Resolve a retained pending identity once; established cuts never move."""
-    if observed_at.utcoffset() is None or lane.provider not in {"codex", "claude"}:
+    if observed_at.utcoffset() is None or lane.provider not in {
+        "codex",
+        "claude",
+        "antigravity",
+    }:
         raise MemoryError("invalid_input")
     if baseline_error is not None and (
         baseline_error not in get_args(BaselineError.__value__)
@@ -551,7 +555,7 @@ async def _update_progress(
 ) -> ConversationReceipt:
     if all(row[key] == value for key, value in values.items()):
         return conversation_receipt(row)
-    if row["provider"] in {"codex", "claude"}:
+    if row["provider"] in {"codex", "claude", "antigravity"}:
         values = {**values, "capture_generation": row["capture_generation"] + 1}
     updated = (
         (
