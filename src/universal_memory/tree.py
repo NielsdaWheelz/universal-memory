@@ -77,7 +77,7 @@ from .schema import (
 )
 
 # Candidate calibration is separate from historical archive search.
-PAIR_SIMILARITY = 0.65
+PAIR_SIMILARITY = 0.64
 _WORK_LEASE_SECONDS = 360
 
 
