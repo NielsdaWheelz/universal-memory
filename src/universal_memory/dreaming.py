@@ -11,8 +11,9 @@ from pydantic import JsonValue
 from sqlalchemy import func, insert, literal, select, union_all, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from . import tree
+from . import graph
 from .archive import lock_state
+from .graph import ViewSize
 from .policy import (
     ARCHIVE_GENERATION,
     DREAM_RESULT_BYTES,
@@ -31,9 +32,9 @@ from .schema import (
     memory_state,
     source_record,
 )
-from .tree import ViewSize
 from .types import (
     ArchiveGeneration,
+    ChatRef,
     DreamInput,
     DreamReference,
     DreamResult,
@@ -46,9 +47,23 @@ from .types import (
 
 
 def render_lines(nodes: Sequence[Node]) -> str:
-    return "\n".join(
-        f"{line.node.model_dump_json()}|{prompt_json_text(line.text)}" for line in nodes
-    )
+    lines: list[str] = []
+    for line in nodes:
+        body = line.text
+        if line.activity is not None:
+            date = "receipt time" if line.activity.receipt else "source time"
+            body = (
+                f"frozen coverage: {line.count} retained parts, latest {date} "
+                f"{line.activity.at.isoformat()}\n{body}"
+            )
+        lines.append(f"{line.node.model_dump_json()}|{prompt_json_text(body)}")
+    return "\n".join(lines)
+
+
+def _original_reference(node: Node) -> DreamReference:
+    if node.activity is not None or isinstance(node.node, ChatRef):
+        raise MemoryError("source_conflict")
+    return node.node
 
 
 def render_dream_view(
@@ -78,11 +93,11 @@ async def dream_input(
             sample=(),
             references=(),
         )
-    revision = await tree.graph_revision(connection)
+    revision = await graph.graph_revision(connection)
     # A nonadjacent pair may straddle either boundary. Reproject the whole
     # shortened interval so its checkpoint can never skip an original.
     while True:
-        rows = await tree.graph_frontier(
+        rows = await graph.graph_frontier(
             connection,
             start=start,
             cutoff=end,
@@ -95,7 +110,7 @@ async def dream_input(
         if end == start + 1:
             raise MemoryError("unavailable")
         end = start + max(1, (end - start) // 2)
-    references: list[DreamReference] = [item.reference for item in accepted]
+    references: list[DreamReference] = [_original_reference(item) for item in accepted]
     # One ticket per conversational original, regardless of its part count.
     originals = (
         select(
@@ -144,7 +159,7 @@ async def dream_input(
             )
         represented = [
             Node.from_graph(row)
-            for row in await tree.graph_frontier(
+            for row in await graph.graph_frontier(
                 connection,
                 start=position,
                 cutoff=position + count,
@@ -172,7 +187,7 @@ async def dream_input(
                 }
             )
             references.append(RecordReference(store=choice["store"], id=choice["id"]))
-            references.extend(item.reference for item in preview)
+            references.extend(_original_reference(item) for item in preview)
     return DreamInput(
         generation=ARCHIVE_GENERATION,
         seed_start=start,
@@ -208,11 +223,11 @@ async def complete_dream(
                 raise MemoryError("invalid_input")
             if (
                 reference.kind == "parent"
-                and await tree.graph_node(
+                and await graph.graph_node(
                     connection,
                     reference.id,
                     cutoff=seed.cutoff,
-                    revision=await tree.graph_revision(connection),
+                    revision=await graph.graph_revision(connection),
                 )
                 is None
             ):

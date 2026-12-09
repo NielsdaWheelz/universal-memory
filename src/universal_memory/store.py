@@ -13,12 +13,12 @@ from xml.sax.saxutils import escape
 
 from llm_tools import prompt_json_text
 from pydantic import JsonValue
-from sqlalchemy import Numeric, func, literal, or_, select, text, tuple_, update
+from sqlalchemy import Numeric, and_, func, literal, or_, select, text, tuple_, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from sqlalchemy.sql.elements import ColumnElement
 
-from . import archive, dreaming, nexus, retrieval, tree
+from . import archive, dreaming, graph, nexus, retrieval, tree
 from .nexus import NexusIngest, NexusReceipt
 from .policy import (
     ARCHIVE_GENERATION,
@@ -53,6 +53,7 @@ from .schema import (
     source_record,
 )
 from .types import (
+    ChatRef,
     ConversationReceipt,
     DateResult,
     DreamInput,
@@ -61,6 +62,7 @@ from .types import (
     Lane,
     LeafRef,
     Node,
+    NodeActivity,
     NodeRef,
     Occurrence,
     OpenInput,
@@ -348,6 +350,10 @@ class MemoryStore:
         tag = blake2s(value.encode(), key=self._cursor_key, digest_size=12).hexdigest()
         return f"{value}:{tag}"
 
+    def _chat_proof(self, id: int, offset: int, grant: str) -> str:
+        value = f"chat:{id}:{offset}:{grant}"
+        return blake2s(value.encode(), key=self._cursor_key, digest_size=12).hexdigest()
+
     async def ready_view(
         self, cutoff: int | None = None, *, grant: str = "owner"
     ) -> ReadyView:
@@ -363,7 +369,7 @@ class MemoryStore:
                 await connection.scalar(select(memory_state.c.view_through)) or 0
             )
             through = min(ready, admitted)
-            revision = await tree.graph_revision(connection)
+            revision = await graph.graph_revision(connection)
             coverage = ViewCoverage(
                 revision=revision,
                 through=through,
@@ -408,7 +414,7 @@ class MemoryStore:
             if size(template) - base_size > RECENT_BYTES:
                 raise MemoryError("unavailable")
 
-            def brief(rows: Sequence[tree.GraphNode]) -> ReadyView:
+            def brief(rows: Sequence[graph.GraphNode]) -> ReadyView:
                 entries = tuple(
                     Node.from_graph(row)
                     for row in sorted(rows, key=lambda r: (r.first_position, r.id))
@@ -423,25 +429,43 @@ class MemoryStore:
                 )
 
             # Freeze identities, then load only the prose that could fit.
-            frontier = await tree.graph_frontier_ids(
+            originals = await graph.graph_frontier_ids(
                 connection, cutoff=through, revision=revision
             )
-            if sum(1 << level for _, level, _, _ in frontier) != through:
+            if sum(1 << level for _, level, _, _ in originals) != through:
                 raise MemoryError("unavailable")
-            full_ids = tuple(row[0] for row in frontier)
+            full_ids = tuple(row[0] for row in originals)
+            frontier = await graph.graph_brief_ids(
+                connection, cutoff=through, revision=revision
+            )
             protected: set[int] = set()
-            intervals = [
-                memory_node.c.leaf_position.between(
-                    q.first_position, q.first_position + q.part_count - 1
-                )
+            quoted = [
+                q
                 for e in recent
                 for q in (e.preceding, *e.owner, e.following)
                 if q is not None
             ]
-            if intervals:
+            if quoted:
+                n = memory_node.c
+                witnessed = or_(
+                    *(
+                        n.leaf_position.between(
+                            q.first_position, q.first_position + q.part_count - 1
+                        )
+                        for q in quoted
+                    ),
+                    *(
+                        and_(
+                            n.chat_end_sequence.is_not(None),
+                            n.conversation_id == q.event.conversation_id,
+                            n.last_position >= q.first_position + q.part_count - 1,
+                        )
+                        for q in quoted
+                    ),
+                )
                 ancestors = (
-                    select(memory_node.c.id.label("id"))
-                    .where(or_(*intervals), memory_node.c.id <= revision)
+                    select(n.id.label("id"))
+                    .where(witnessed, n.id <= revision)
                     .cte(recursive=True)
                 )
                 ancestors = ancestors.union(
@@ -455,13 +479,13 @@ class MemoryStore:
             eviction = sorted(
                 frontier, key=lambda r: (r[0] in protected, bool(r[1]), r[2], r[0])
             )
-            active: dict[int, tree.GraphNode] = {}
+            active: dict[int, graph.GraphNode] = {}
             offset = len(eviction)
             while offset:
                 stop = offset
                 offset = max(0, stop - max(64, len(active)))
                 ids = tuple(row[0] for row in eviction[offset:stop])
-                fetched = await tree.graph_nodes(
+                fetched = await graph.graph_nodes(
                     connection, ids, cutoff=through, revision=revision
                 )
                 if len(fetched) != len(ids):
@@ -471,7 +495,10 @@ class MemoryStore:
                     break
             roots = tuple(active.values())
             view = brief(roots)
-            if any(row.level for row in roots) and size(view) < READY_VIEW_TARGET_BYTES:
+            if (
+                any(row.level and row.domain != "chat" for row in roots)
+                and size(view) < READY_VIEW_TARGET_BYTES
+            ):
                 # Expanding reverses the fold priority. Every ancestor is newer
                 # or equally recent and at least twice as large as its child.
                 # Ordering eligible parents by that priority is topological.
@@ -483,6 +510,7 @@ class MemoryStore:
                     select(columns.id)
                     .where(
                         columns.level > 0,
+                        columns.chat_part_count.is_(None),
                         columns.last_position < through,
                         columns.id <= revision,
                     )
@@ -492,8 +520,8 @@ class MemoryStore:
                 )
                 async with connection.stream_scalars(expansion) as parents:
                     async for batch in parents.partitions(64):
-                        edges = await tree.graph_edges(connection, parents=batch)
-                        children = await tree.graph_nodes(
+                        edges = await graph.graph_edges(connection, parents=batch)
+                        children = await graph.graph_nodes(
                             connection,
                             [child for group in edges.values() for child in group],
                             cutoff=through,
@@ -501,10 +529,10 @@ class MemoryStore:
                         )
                         for parent_id in batch:
                             group = edges.get(parent_id, ())
-                            if (
-                                parent_id not in active
-                                or len(group) != 2
-                                or any(child not in children for child in group)
+                            if parent_id not in active:
+                                continue
+                            if len(group) != 2 or any(
+                                child not in children for child in group
                             ):
                                 raise MemoryError("unavailable")
                             parent = active.pop(parent_id)
@@ -532,13 +560,6 @@ class MemoryStore:
                     else:
                         low = mid + 1
                 view = brief(removal[low:])
-            else:
-                full_ids = tuple(
-                    row.id
-                    for row in sorted(
-                        active.values(), key=lambda row: (row.first_position, row.id)
-                    )
-                )
             snapshot = _Snapshot(view, full_ids, grant)
         self._snapshots[identifier] = snapshot
         if len(self._snapshots) > VIEW_SNAPSHOTS:
@@ -611,7 +632,7 @@ class MemoryStore:
             )
 
         stop = offset
-        batch: dict[int, tree.GraphNode] = {}
+        batch: dict[int, graph.GraphNode] = {}
         async with self._read() as db:
             current = await self._cutoff(db, cutoff)
             if b.admitted_through > current or (
@@ -626,7 +647,7 @@ class MemoryStore:
                 if full and stop < len(snapshot.full_ids):
                     graph_id = snapshot.full_ids[stop]
                     if graph_id not in batch:
-                        batch = await tree.graph_nodes(
+                        batch = await graph.graph_nodes(
                             db,
                             snapshot.full_ids[stop : stop + 64],
                             cutoff=b.through,
@@ -656,7 +677,9 @@ class MemoryStore:
                 stop += 1
         return page(stop)
 
-    async def zoom(self, node: NodeRef, cutoff: int | None = None) -> ZoomResult:
+    async def zoom(
+        self, node: NodeRef, cutoff: int | None = None, *, grant: str = "owner"
+    ) -> ZoomResult:
         async with self._read() as connection:
             admitted = await self._cutoff(connection, cutoff)
             if isinstance(node, LeafRef):
@@ -684,25 +707,73 @@ class MemoryStore:
                     raise MemoryError("not_found")
                 result = retrieval.leaf_zoom(original)
             else:
-                revision = await tree.graph_revision(connection)
-                parent = await tree.graph_node(
+                revision = await graph.graph_revision(connection)
+                parent = await graph.graph_node(
                     connection, node.id, cutoff=admitted, revision=revision
                 )
-                if parent is None or not parent.level:
+                if parent is None:
                     raise MemoryError("not_found")
-                children = await tree.graph_children(
-                    connection, node.id, cutoff=admitted, revision=revision
-                )
-                if len(children) != 2:
-                    raise MemoryError("unavailable")
-                result = ZoomResult(
-                    notice=NOTICE,
-                    nodes=tuple(Node.from_graph(child) for child in children),
-                )
+                if isinstance(node, ChatRef):
+                    result = await self._zoom_chat(connection, node, parent, grant)
+                else:
+                    if not parent.level:
+                        raise MemoryError("not_found")
+                    children = await graph.graph_children(
+                        connection, node.id, cutoff=admitted, revision=revision
+                    )
+                    if len(children) != 2:
+                        raise MemoryError("unavailable")
+                    result = ZoomResult(
+                        notice=NOTICE,
+                        nodes=tuple(Node.from_graph(child) for child in children),
+                    )
             wire = result.model_dump(mode="json")
             if max(encoded_size(wire), self._result_size(wire)) > RESULT_BYTES:
                 raise MemoryError("unavailable")
             return result
+
+    async def _zoom_chat(
+        self,
+        connection: AsyncConnection,
+        ref: ChatRef,
+        chat: graph.GraphNode,
+        grant: str,
+    ) -> ZoomResult:
+        if chat.snapshot is None:
+            raise MemoryError("not_found")
+        if ref.offset and ref.proof != self._chat_proof(ref.id, ref.offset, grant):
+            raise MemoryError("stale_view")
+        blocks = await graph.graph_chat_blocks(connection, chat)
+        if sum(block.count for block in blocks) != chat.count:
+            raise MemoryError("source_conflict")
+        if ref.offset >= len(blocks):
+            raise MemoryError("not_found")
+        first, *remaining = blocks[ref.offset :]
+        nodes = (Node.from_graph(first),)
+        if remaining:
+            offset = ref.offset + 1
+            latest = max(
+                remaining,
+                key=lambda block: (block.activity_at, not block.activity_is_receipt),
+            )
+            nodes += (
+                Node(
+                    node=ChatRef(
+                        id=ref.id,
+                        offset=offset,
+                        proof=self._chat_proof(ref.id, offset, grant),
+                    ),
+                    level=0,
+                    first=remaining[0].first_position,
+                    last=remaining[-1].last_position,
+                    part_count=sum(block.count for block in remaining),
+                    activity=NodeActivity(
+                        at=latest.activity_at, receipt=latest.activity_is_receipt
+                    ),
+                    text="remaining blocks of this frozen chat",
+                ),
+            )
+        return ZoomResult(notice=NOTICE, nodes=nodes)
 
     async def date(
         self, position: int, cutoff: int | None = None, *, generation: int = 1

@@ -217,9 +217,11 @@ MEMORY_VIEW_SPEC = ToolSpec[ViewInput, ViewPage, MemoryToolFailure](
 )
 MEMORY_ZOOM_SPEC = ToolSpec[ZoomInput, ZoomResult, MemoryToolFailure](
     id=ToolId("memory.zoom"),
-    summary="Open two stored child nodes, or a source part/note at a leaf.",
+    summary="Open stored children, a frozen chat, or an original leaf.",
     documentation=PromptDocument(
         "Supply the returned node handle. A parent opens its exact two children. "
+        "A chat opens its first local block and, when needed, a continuation for "
+        "the rest of the same frozen prefix. Follow that returned handle to continue. "
         "A leaf opens its retained source part or note, including a pending original. "
         "Use its full_event with open and follow that selector's cursor for all "
         "retained parts. Preserve source omissions. A saved generation-2 archival "

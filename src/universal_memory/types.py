@@ -216,9 +216,25 @@ class ParentRef(Closed):
     id: int = Field(gt=0)
 
 
-type NodeRef = Annotated[LeafRef | ParentRef, Field(discriminator="kind")]
+class ChatRef(Closed):
+    kind: Literal["chat"] = "chat"
+    id: int = Field(gt=0, le=2**63 - 1)
+    offset: int = Field(default=0, ge=0, le=62)
+    proof: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{24}$", exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def continuation(self) -> Self:
+        if (self.offset == 0) != (self.proof is None):
+            raise ValueError("a chat continuation requires its proof")
+        return self
+
+
+type NodeRef = Annotated[LeafRef | ParentRef | ChatRef, Field(discriminator="kind")]
 type Reference = Annotated[
-    RecordReference | RangeReference | LeafRef | ParentRef, Field(discriminator="kind")
+    RecordReference | RangeReference | LeafRef | ParentRef | ChatRef,
+    Field(discriminator="kind"),
 ]
 
 
@@ -744,25 +760,42 @@ class ConversationReceipt(Closed):
     foreign: bool = False
 
 
+class NodeActivity(Closed):
+    at: AwareDatetime
+    receipt: bool
+
+
 class Node(Closed):
     node: NodeRef
     level: int = Field(ge=0, le=62)
     first: int = Field(ge=0)
     last: int = Field(ge=0)
+    part_count: int = Field(gt=0)
+    activity: NodeActivity | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     text: str
 
     @classmethod
     def from_graph(cls, row: GraphNode) -> Self:
-        handle: NodeRef = (
-            LeafRef(position=row.leaf_position)
-            if row.leaf_position is not None
-            else ParentRef(id=row.id)
-        )
+        handle: NodeRef
+        if row.leaf_position is not None:
+            handle = LeafRef(position=row.leaf_position)
+        elif row.snapshot is not None:
+            handle = ChatRef(id=row.id)
+        else:
+            handle = ParentRef(id=row.id)
         return cls(
             node=handle,
             level=row.level,
             first=row.first_position,
             last=row.last_position,
+            part_count=row.count,
+            activity=(
+                NodeActivity(at=row.activity_at, receipt=row.activity_is_receipt)
+                if row.chat_part_count is not None
+                else None
+            ),
             text=row.text,
         )
 
@@ -772,19 +805,27 @@ class Node(Closed):
 
     @property
     def count(self) -> int:
-        return 1 << self.level
+        return self.part_count
 
     @model_validator(mode="after")
     def bounds(self) -> Self:
         if self.last - self.first + 1 < self.count:
             raise ValueError("node bounds cannot contain its leaves")
+        if self.activity is None and self.count != 1 << self.level:
+            raise ValueError("original node width disagrees with its part count")
+        if self.activity is not None and self.count < 1 << self.level:
+            raise ValueError("a chat unit must cover at least one part")
         if isinstance(self.node, LeafRef):
             if (
                 self.level
                 or self.first != self.node.position
                 or self.last != self.first
+                or self.activity is not None
             ):
                 raise ValueError("leaf position differs from its bounds")
+        elif isinstance(self.node, ChatRef):
+            if self.level or self.activity is None:
+                raise ValueError("a chat is one dated pairing unit")
         elif self.level == 0:
             raise ValueError("a parent has two children")
         return self
