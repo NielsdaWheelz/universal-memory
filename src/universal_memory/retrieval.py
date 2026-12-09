@@ -1203,7 +1203,7 @@ async def search_pair_nodes(
             ),
         ),
     )
-    ranked_ids = [identifier for _, identifier in ordered[: value.limit]]
+    ranked_ids = [cast(int, identifier) for _, identifier in ordered[: value.limit]]
     nodes = await pair_candidates(connection, node.id.in_(ranked_ids))
     result = PairSearchResult(
         nodes=(),
