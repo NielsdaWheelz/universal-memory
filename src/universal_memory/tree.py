@@ -563,11 +563,13 @@ async def _stage_selection(
 ) -> WorkTask | None:
     work_id = cast(int, row["id"])
     packet = cast(dict[str, object] | None, row["packet"])
+    scope = str(publish_cutoff) if publish_cutoff is not None else None
     if (
         packet
         and packet["phase"] == "select"
         and packet["role_revision"] == role_revision
         and int(cast(str, packet["cutoff"])) <= cutoff
+        and packet["publish_cutoff"] == scope
     ):
         preferred = cast(dict[str, object] | None, packet["preferred"])
         selected = (
@@ -629,9 +631,7 @@ async def _stage_selection(
             "source_through": str(anchor.last_position + 1),
             "cutoff": str(cutoff),
             "revision": str(revision),
-            "publish_cutoff": str(publish_cutoff)
-            if publish_cutoff is not None
-            else None,
+            "publish_cutoff": scope,
             "role_revision": role_revision,
         }
         attempts = 0
