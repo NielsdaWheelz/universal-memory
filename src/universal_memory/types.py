@@ -44,9 +44,9 @@ from .policy import (
 if TYPE_CHECKING:
     from .graph import GraphNode
 
+from .policy import Provider as Provider
 
 type NativeProvider = Literal["codex", "claude", "antigravity", "jarvis"]
-type Provider = Literal["codex", "claude", "antigravity", "jarvis", "nexus"]
 type Store = Literal["source_record", "memory_log", "memory_summary"]
 type Role = Literal["owner", "assistant", "peer", "tool", "host", "unknown"]
 type Kind = Literal[

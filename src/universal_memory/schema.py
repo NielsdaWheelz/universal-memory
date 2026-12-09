@@ -29,6 +29,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.types import TypeEngine
 
 from .policy import (
+    EMBEDDABLE_SPEAKERS,
     EMBEDDING_DIMENSIONS,
     EVENT_BYTES,
     NODE_HARD_BYTES,
@@ -437,7 +438,7 @@ RECORD_TABLES: dict[Store, Table] = {
 }
 conversational_text = and_(
     source_record.c.kind == "text",
-    source_record.c.role.in_(("owner", "assistant", "peer")),
+    source_record.c.role.in_(EMBEDDABLE_SPEAKERS),
 )
 
 

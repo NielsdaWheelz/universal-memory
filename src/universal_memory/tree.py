@@ -68,6 +68,13 @@ from .graph import (
 from .graph import (
     graph_revision as graph_revision,
 )
+from .operator import (
+    CompactionInventoryRow,
+    CompactionStatus,
+    compaction_inventory,
+    compaction_inventory_sql,
+    unplanned_chat_snapshots,
+)
 from .policy import (
     COMPACTION_BATCH_SIZE,
     COMPACTION_CALLS,
@@ -76,6 +83,7 @@ from .policy import (
     EMBEDDING_BATCH_SIZE,
     NODE_HARD_BYTES,
     PAIR_SEARCH_CALLS,
+    RETAINED_TEXT_WHITESPACE,
     MemoryError,
     bounded_text,
     canonical_json,
@@ -401,43 +409,11 @@ async def _discover_leaves(
     return True
 
 
-_UNPLANNED_CHAT_SNAPSHOTS = """
-    WITH ends AS (
-        SELECT DISTINCT ON (n.conversation_id)
-            n.conversation_id, n.leaf_position AS position
-        FROM memory_node n
-        JOIN memory_leaf l ON l.position = n.leaf_position
-        JOIN source_record r ON r.id = l.source_record_id
-        WHERE n.start_slot IS NOT NULL AND n.leaf_position < :cutoff
-            AND r.part + 1 = r.part_count
-        ORDER BY n.conversation_id, n.start_slot DESC
-    )
-    SELECT e.position
-    FROM ends e
-    WHERE NOT EXISTS (
-        SELECT 1 FROM memory_node_child WHERE chat_id = e.conversation_id
-    ) AND NOT EXISTS (
-        SELECT 1 FROM memory_compaction_work WHERE snapshot_position = e.position
-    ) AND NOT EXISTS (
-        SELECT 1 FROM memory_compaction_work w
-        JOIN memory_node n ON n.leaf_position = w.snapshot_position
-        WHERE w.kind = 'snapshot' AND w.state = 'pending'
-            AND n.conversation_id = e.conversation_id
-    ) AND NOT EXISTS (
-        SELECT 1 FROM memory_compaction_work w
-        JOIN memory_node n ON n.id = w.node_id
-        WHERE w.kind = 'pair' AND w.state <> 'done'
-            AND n.conversation_id = e.conversation_id
-            AND n.start_slot IS NOT NULL AND n.last_position <= e.position
-    )
-"""
-
-
 async def _discover_chat_snapshots(connection: AsyncConnection, cutoff: int) -> bool:
     queued = await connection.execute(
         sql(f"""
         INSERT INTO memory_compaction_work (kind, snapshot_position)
-        SELECT 'snapshot', position FROM ({_UNPLANNED_CHAT_SNAPSHOTS}) due
+        SELECT 'snapshot', position FROM ({unplanned_chat_snapshots(":cutoff")}) due
         ORDER BY position
         ON CONFLICT (snapshot_position) DO NOTHING
         """),
@@ -1605,28 +1581,6 @@ async def release_compaction_claim(connection: AsyncConnection, task: WorkTask) 
     return True
 
 
-async def retry_compression(connection: AsyncConnection, work_id: int) -> bool:
-    row = await _work_row(connection, work_id)
-    if row["state"] != "failed":
-        return False
-    packet = cast(dict[str, object] | None, row["packet"])
-    if row["kind"] == "pair" and packet is not None and packet.get("phase") == "merge":
-        children = tuple(int(value) for value in cast(list[str], packet["children"]))
-        if not await _unconsumed(connection, children):
-            packet = None
-    await _change_work(
-        connection,
-        work_id,
-        state="pending",
-        packet=packet,
-        attempts=0,
-        error=None,
-        claim=None,
-        due=datetime.now(UTC),
-    )
-    return True
-
-
 async def _store_embedding(
     connection: AsyncConnection,
     work_id: int,
@@ -1893,73 +1847,25 @@ async def compaction_due(
         due is None
         and (cutoff is None or ready == bound)
         and await connection.scalar(
-            sql(f"SELECT EXISTS ({_UNPLANNED_CHAT_SNAPSHOTS})"), {"cutoff": ready}
+            sql(f"SELECT EXISTS ({unplanned_chat_snapshots(':cutoff')})"),
+            {"cutoff": ready},
         )
     ):
         return datetime.now(UTC)
     return due
 
 
-class CompactionStatus(TypedDict):
-    through: int
-    admitted_through: int
-    work: dict[str, dict[str, int]]
-    failed_jobs: list[dict[str, int | str | None]]
-    cutover_embeddings: dict[str, int]
-    next_compaction_at: str | None
-
-
 async def compaction_status(
     connection: AsyncConnection, cutoff: int | None = None
 ) -> CompactionStatus:
-    state = (await connection.execute(select(memory_state))).mappings().one()
-    bound = _bound(cast(int, state["leaf_count"]), cutoff)
-    work = memory_compaction_work
-    grouped = (
-        await connection.execute(
-            select(work.c.kind, work.c.state, func.count())
-            .outerjoin(memory_node, memory_node.c.id == work.c.node_id)
-            .where(_work_at_cutoff(bound))
-            .group_by(work.c.kind, work.c.state)
-        )
-    ).tuples()
-    counts = {
-        kind: {"pending": 0, "failed": 0, "done": 0}
-        for kind in ("leaf", "snapshot", "embedding", "pair")
-    }
-    for kind, status, count in grouped:
-        counts[kind][status] = int(count)
-    failed = (
-        (
-            await connection.execute(
-                select(
-                    work.c.id,
-                    work.c.kind,
-                    func.coalesce(work.c.leaf_position, work.c.snapshot_position).label(
-                        "leaf_position"
-                    ),
-                    work.c.node_id,
-                    work.c.attempts,
-                    work.c.error,
-                )
-                .outerjoin(memory_node, memory_node.c.id == work.c.node_id)
-                .where(work.c.state == "failed", _work_at_cutoff(bound))
-                .order_by(work.c.id)
-                .limit(32)
-            )
-        )
-        .mappings()
-        .all()
+    if cutoff is not None:
+        admitted = int(await connection.scalar(select(memory_state.c.leaf_count)) or 0)
+        _bound(admitted, cutoff)
+    inventory = await connection.execute(
+        sql(compaction_inventory_sql(":cutoff", ":whitespace")),
+        {"cutoff": cutoff, "whitespace": RETAINED_TEXT_WHITESPACE},
     )
-    due = await compaction_due(connection, cutoff)
-    return {
-        "through": min(bound, cast(int, state["view_through"])),
-        "admitted_through": bound,
-        "work": counts,
-        "failed_jobs": [dict(row) for row in failed],
-        "cutover_embeddings": await _cutover_embedding_counts(connection, bound),
-        "next_compaction_at": due.isoformat() if due is not None else None,
-    }
+    return compaction_inventory(cast(CompactionInventoryRow, inventory.tuples().one()))
 
 
 async def verify_pairing(connection: AsyncConnection, cutoff: int) -> dict[str, int]:
@@ -1983,7 +1889,7 @@ async def verify_pairing(connection: AsyncConnection, cutoff: int) -> dict[str, 
         )
     )
     if awaiting or await connection.scalar(
-        sql(f"SELECT EXISTS ({_UNPLANNED_CHAT_SNAPSHOTS})"), {"cutoff": bound}
+        sql(f"SELECT EXISTS ({unplanned_chat_snapshots(':cutoff')})"), {"cutoff": bound}
     ):
         raise MemoryError("compaction_blocked")
     exact = int(

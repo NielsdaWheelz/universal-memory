@@ -15,6 +15,7 @@ from . import retrieval
 from .policy import (
     BATCH_EVENTS,
     BODY_BYTES,
+    NATIVE_CAPTURE_PROVIDERS,
     OPEN_IDENTITIES,
     RESULT_BYTES,
     MemoryError,
@@ -555,7 +556,7 @@ async def _update_progress(
 ) -> ConversationReceipt:
     if all(row[key] == value for key, value in values.items()):
         return conversation_receipt(row)
-    if row["provider"] in {"codex", "claude", "antigravity"}:
+    if row["provider"] in NATIVE_CAPTURE_PROVIDERS:
         values = {**values, "capture_generation": row["capture_generation"] + 1}
     updated = (
         (
@@ -805,13 +806,3 @@ async def park_capture(
     ):
         raise MemoryError("stale_checkpoint")
     return await _update_progress(connection, row, {"capture_error": code})
-
-
-async def retry_capture(connection: AsyncConnection, conversation_id: UUID) -> None:
-    await lock_state(connection)
-    row = await _lock_conversation(connection, conversation_id)
-    if row["worker_excluded"]:
-        raise MemoryError("forbidden")
-    if row["baseline_error"] is not None:
-        raise MemoryError("unavailable")
-    await _update_progress(connection, row, {"capture_error": None})

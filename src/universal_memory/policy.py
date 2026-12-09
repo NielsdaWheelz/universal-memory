@@ -4,10 +4,17 @@ import math
 import re
 import struct
 from collections.abc import Sequence
-from typing import cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import rfc8785
-from pydantic import JsonValue
+
+if TYPE_CHECKING:
+    from pydantic import JsonValue
+
+type Provider = Literal["codex", "claude", "antigravity", "jarvis", "nexus"]
+
+NATIVE_CAPTURE_PROVIDERS = ("codex", "claude", "antigravity")
+EMBEDDABLE_SPEAKERS = ("owner", "assistant", "peer")
 
 PART_BYTES = NOTE_BYTES = CANDIDATE_BYTES = 8_000
 NODE_TARGET_BYTES = 512
@@ -92,7 +99,7 @@ class MemoryError(ValueError):
 
 
 def canonical_json(value: object) -> str:
-    return rfc8785.dumps(cast(JsonValue, value)).decode()
+    return rfc8785.dumps(cast("JsonValue", value)).decode()
 
 
 def encoded_size(value: object) -> int:

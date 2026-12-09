@@ -4,14 +4,13 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from hashlib import blake2s
 from secrets import token_bytes
 from typing import Literal, cast
 from uuid import UUID, uuid4
 from xml.sax.saxutils import escape
 
-from pydantic import JsonValue
 from sqlalchemy import Numeric, and_, func, literal, or_, select, text, tuple_, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
@@ -42,13 +41,11 @@ from .policy import (
 from .schema import (
     RECORD_TABLES,
     embedding_text,
-    memory_lane,
     memory_leaf,
     memory_log,
     memory_node,
     memory_node_child,
     memory_state,
-    source_conversation,
     source_record,
 )
 from .types import (
@@ -224,9 +221,7 @@ class MemoryStore:
     append_note = staticmethod(archive.append_note)
     recover_note = staticmethod(archive.recover_note)
     park_capture = staticmethod(archive.park_capture)
-    retry_capture = staticmethod(archive.retry_capture)
     park_compaction = staticmethod(tree.park_compaction)
-    retry_compression = staticmethod(tree.retry_compression)
     complete_dream = staticmethod(dreaming.complete_dream)
     claim_nightly = staticmethod(dreaming.claim_nightly)
 
@@ -928,111 +923,3 @@ class MemoryStore:
             if identifier is None:
                 raise MemoryError("not_found")
         return len(prepared)
-
-    async def status(self) -> dict[str, JsonValue]:
-        async with self._read() as connection:
-            state = dict(
-                (await connection.execute(select(memory_state))).mappings().one()
-            )
-            compression = await tree.compaction_status(connection)
-            eligible = int(
-                await connection.scalar(
-                    select(func.count())
-                    .select_from(
-                        memory_leaf.outerjoin(
-                            memory_log, memory_leaf.c.note_id == memory_log.c.id
-                        )
-                    )
-                    .where(
-                        memory_leaf.c.position >= state["dream_through"],
-                        memory_log.c.synthesis.is_(None),
-                    )
-                )
-                or 0
-            )
-            gaps = int(
-                await connection.scalar(
-                    select(func.count())
-                    .select_from(source_record)
-                    .where(source_record.c.kind == "gap")
-                )
-                or 0
-            )
-            lanes = (await connection.execute(select(memory_lane))).mappings().all()
-            conversations = (
-                (
-                    await connection.execute(
-                        select(
-                            source_conversation.c.id,
-                            source_conversation.c.provider,
-                            source_conversation.c.native_id,
-                            source_conversation.c.machine,
-                            source_conversation.c.account,
-                            source_conversation.c.capture_id,
-                            source_conversation.c.capture_after_event_id,
-                            source_conversation.c.baseline_error,
-                            source_conversation.c.checkpoint_event_id,
-                            source_conversation.c.checkpoint_native_digest,
-                            source_conversation.c.checkpoint_capture_digest,
-                            source_conversation.c.last_read_at,
-                            source_conversation.c.capture_error,
-                            source_conversation.c.worker_excluded,
-                        ).order_by(
-                            source_conversation.c.provider,
-                            source_conversation.c.native_id,
-                        )
-                    )
-                )
-                .mappings()
-                .all()
-            )
-            embedding_rows = retrieval.embedding_rows(
-                select(memory_state.c.leaf_count).scalar_subquery()
-            )
-            rows = embedding_rows.c
-            embedding_eligible, embedded, oldest = (
-                await connection.execute(
-                    select(
-                        func.count(),
-                        func.count().filter(rows.embedded),
-                        func.min(rows.stored_at).filter(~rows.embedded),
-                    ).select_from(embedding_rows)
-                )
-            ).one()
-
-            def json_row(value: dict[str, object]) -> dict[str, JsonValue]:
-                return {
-                    name: str(item)
-                    if isinstance(item, UUID | datetime)
-                    else cast(JsonValue, item)
-                    for name, item in value.items()
-                }
-
-            return {
-                "compression": cast(JsonValue, compression),
-                "dreaming": {
-                    "dream_through": state["dream_through"],
-                    "eligible_backlog": eligible,
-                    "last_nightly_attempt_at": str(state["last_nightly_attempt_at"])
-                    if state["last_nightly_attempt_at"]
-                    else None,
-                },
-                "embedding": {
-                    "eligible": embedding_eligible,
-                    "embedded": embedded,
-                    "pending": embedding_eligible - embedded,
-                    "oldest_pending_at": (
-                        None if oldest is None else oldest.astimezone(UTC).isoformat()
-                    ),
-                },
-                "gaps": gaps,
-                "pending_baselines": sum(
-                    row["baseline_error"] is not None and not row["worker_excluded"]
-                    for row in conversations
-                ),
-                "excluded_workers": sum(
-                    bool(row["worker_excluded"]) for row in conversations
-                ),
-                "lanes": [json_row(dict(row)) for row in lanes],
-                "conversations": [json_row(dict(row)) for row in conversations],
-            }
