@@ -31,7 +31,6 @@ from .policy import (
     CURSOR_CHARACTERS,
     EXCHANGE_BYTES,
     FUSION_K,
-    NODE_HARD_BYTES,
     NOTICE,
     OPEN_IDENTITIES,
     OPEN_NOTICE,
@@ -1126,15 +1125,11 @@ async def search(
     )
 
 
-def pair_candidate(
-    row: RowMapping, text_limit: int = NODE_HARD_BYTES
-) -> PairSearchCandidate:
-    saved = row["text"]
-    excerpt = clip_utf8(saved, text_limit)
+def pair_candidate(row: RowMapping) -> PairSearchCandidate:
     return PairSearchCandidate(
         id=str(row["id"]),
-        text=excerpt,
-        clipped=excerpt != saved,
+        text=row["text"],
+        clipped=False,
         activity_at=row["activity_at"],
         activity_is_receipt=row["activity_is_receipt"],
     )
@@ -1213,7 +1208,7 @@ async def search_pair_nodes(
             ).where(node.id.in_(ranked_ids))
         )
     ).mappings()
-    nodes = {row["id"]: pair_candidate(row, PREVIEW_BYTES) for row in rows}
+    nodes = {row["id"]: pair_candidate(row) for row in rows}
     result = PairSearchResult(
         nodes=(),
         lexical_candidates=lexical_count,
