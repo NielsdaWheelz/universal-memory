@@ -86,7 +86,7 @@ from .policy import (
 )
 from .retrieval import (
     ResultSize,
-    pair_candidate,
+    pair_candidates,
     pair_embedding_parked,
     preceding_speech,
     search_pair_nodes,
@@ -151,9 +151,7 @@ class _SearchReceipt(TypedDict):
 
 def _issued_ids(preferred: str | None, reads: Sequence[_SearchReceipt]) -> set[str]:
     ids = {id for read in reads for id in read["ids"]}
-    if preferred is not None:
-        ids.add(preferred)
-    return ids
+    return ids if preferred is None else ids | {preferred}
 
 
 @dataclass(frozen=True, slots=True)
@@ -600,9 +598,15 @@ async def _thread_context(
         return "", None
     record = source_record.c
     leaf = memory_leaf.c
+    first_record = (
+        select(leaf.source_record_id)
+        .where(leaf.position == anchor.first_position)
+        .correlate(None)
+        .scalar_subquery()
+    )
     previous = (
         await connection.execute(
-            select(record.id, leaf.position)
+            select(record.id, leaf.position, first_record.label("anchor_record"))
             .join(memory_leaf, leaf.source_record_id == record.id)
             .where(
                 record.conversation_id == origin.conversation_id,
@@ -615,17 +619,11 @@ async def _thread_context(
     ).one_or_none()
     if previous is None:
         return "", None
-    anchor_record = await connection.scalar(
-        select(record.id).where(
-            record.conversation_id == origin.conversation_id,
-            record.sequence == origin.first_sequence,
-        )
-    )
-    if anchor_record is None:
+    if previous.anchor_record is None:
         raise MemoryError("source_conflict")
     preceding = await preceding_speech(
         connection,
-        RecordReference(store="source_record", id=anchor_record),
+        RecordReference(store="source_record", id=previous.anchor_record),
         anchor.first_position + 1,
     )
     pieces = [
@@ -660,23 +658,16 @@ async def _thread_context(
     )
     if group is None:
         return "\n".join(pieces), None
-    candidate = (
-        (
-            await connection.execute(
-                select(memory_node).where(
-                    memory_node.c.id == group.id,
-                    semantic_peers(anchor, cutoff, revision),
-                )
-            )
-        )
-        .mappings()
-        .one_or_none()
+    candidates = await pair_candidates(
+        connection,
+        and_(memory_node.c.id == group.id, semantic_peers(anchor, cutoff, revision)),
     )
+    candidate = candidates.get(group.id)
     if group.level > 0 and candidate is None:
         pieces.append(
             canonical_json({"containing_group": group.text, "clipped": False})
         )
-    return "\n".join(pieces), None if candidate is None else pair_candidate(candidate)
+    return "\n".join(pieces), candidate
 
 
 async def _stage_selection(
@@ -711,19 +702,17 @@ async def _stage_selection(
         model = packet.get("waiting_model")
         if model and await connection.scalar(
             select(
-                exists(
-                    select(memory_node.c.id).where(
-                        semantic_peers(
-                            anchor,
-                            int(cast(str, packet["cutoff"])),
-                            int(cast(str, packet["revision"])),
-                        ),
-                        ~pair_embedding_parked(),
-                        or_(
-                            memory_node.c.embedding.is_(None),
-                            memory_node.c.embedding_model.is_distinct_from(model),
-                        ),
-                    )
+                exists().where(
+                    semantic_peers(
+                        anchor,
+                        int(cast(str, packet["cutoff"])),
+                        int(cast(str, packet["revision"])),
+                    ),
+                    ~pair_embedding_parked(),
+                    or_(
+                        memory_node.c.embedding.is_(None),
+                        memory_node.c.embedding_model.is_distinct_from(model),
+                    ),
                 )
             )
         ):
@@ -735,7 +724,10 @@ async def _stage_selection(
             return None
     else:
         eligible = semantic_peers(anchor, cutoff, revision)
-        if not await connection.scalar(select(exists().where(eligible))):
+        peers = (
+            await connection.scalars(select(memory_node.c.id).where(eligible).limit(2))
+        ).all()
+        if not peers:
             await _change_work(
                 connection,
                 work_id,
@@ -750,9 +742,6 @@ async def _stage_selection(
             if anchor.domain == "shared"
             else ("", None)
         )
-        alternatives = selected is None or await connection.scalar(
-            select(exists().where(eligible, memory_node.c.id != int(selected.id)))
-        )
         packet = {
             "phase": "select",
             "source": anchor.text,
@@ -760,7 +749,8 @@ async def _stage_selection(
             "context": context,
             "context_through": str(anchor.first_position),
             "preferred": selected.model_dump(mode="json") if selected else None,
-            "may_abstain_without_search": not alternatives,
+            "may_abstain_without_search": selected is not None
+            and tuple(peers) == (int(selected.id),),
             "source_through": str(anchor.last_position + 1),
             "cutoff": str(cutoff),
             "revision": str(revision),
@@ -918,32 +908,17 @@ async def complete_pair_choice(
     preferred_id = preferred["id"] if preferred else None
     if partner is not None and partner not in _issued_ids(preferred_id, reads):
         raise MemoryError("invalid_input")
-    if partner is None:
-        if not reads and not packet["may_abstain_without_search"]:
-            raise MemoryError("invalid_input")
-        if reads and all(item["retryable_missing"] != 0 for item in reads):
-            raise MemoryError("pair_search_pending_index")
-    cutoff = int(cast(str, packet["cutoff"]))
+    if partner is None and not (reads or packet["may_abstain_without_search"]):
+        raise MemoryError("invalid_input")
+    if (
+        partner is None
+        and reads
+        and all(item["retryable_missing"] != 0 for item in reads)
+    ):
+        raise MemoryError("pair_search_pending_index")
     anchor_id = cast(int, row["node_id"])
-    revision = int(cast(str, packet["revision"]))
-    anchor = await graph_node(connection, anchor_id, cutoff=cutoff, revision=revision)
-    if anchor is None:
-        raise MemoryError("source_conflict")
-    chosen = None
-    if partner_id is not None:
-        chosen = await graph_node(
-            connection, partner_id, cutoff=cutoff, revision=revision
-        )
-        if (
-            chosen is None
-            or chosen.level != anchor.level
-            or chosen.id >= anchor.id
-            or chosen.domain != anchor.domain
-            or anchor.domain == "ordinary"
-            or (anchor.snapshot is not None and chosen.origin == anchor.origin)
-        ):
-            raise MemoryError("invalid_input")
-    roots = (anchor.id,) if chosen is None else (anchor.id, chosen.id)
+    # Issuance establishes immutable eligibility. Publication checks current ownership.
+    roots = (anchor_id,) if partner_id is None else (anchor_id, partner_id)
     if not await _unconsumed(connection, roots):
         await _change_work(
             connection,
@@ -964,7 +939,7 @@ async def complete_pair_choice(
         "role_revision": packet["role_revision"],
         "reads": reads,
     }
-    if chosen is None:
+    if partner_id is None:
         await _change_work(
             connection,
             task.work_id,
@@ -974,8 +949,13 @@ async def complete_pair_choice(
             error=None,
         )
         return "abstained"
+    cutoff = int(cast(str, packet["cutoff"]))
+    revision = int(cast(str, packet["revision"]))
+    nodes = await graph_nodes(connection, roots, cutoff=cutoff, revision=revision)
+    if len(nodes) != 2:
+        raise MemoryError("source_conflict")
     children = tuple(
-        sorted((anchor, chosen), key=lambda node: (node.first_position, node.id))
+        sorted(nodes.values(), key=lambda node: (node.first_position, node.id))
     )
     ready = int(await connection.scalar(select(memory_state.c.view_through)) or 0)
     merge = await _merge_input(

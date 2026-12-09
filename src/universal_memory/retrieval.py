@@ -1125,14 +1125,25 @@ async def search(
     )
 
 
-def pair_candidate(row: RowMapping) -> PairSearchCandidate:
-    return PairSearchCandidate(
-        id=str(row["id"]),
-        text=row["text"],
-        clipped=False,
-        activity_at=row["activity_at"],
-        activity_is_receipt=row["activity_is_receipt"],
+async def pair_candidates(
+    connection: AsyncConnection, condition: ColumnElement[bool]
+) -> dict[int, PairSearchCandidate]:
+    node = memory_node.c
+    rows = await connection.execute(
+        select(node.id, node.text, node.activity_at, node.activity_is_receipt).where(
+            condition
+        )
     )
+    return {
+        row.id: PairSearchCandidate(
+            id=str(row.id),
+            text=row.text,
+            clipped=False,
+            activity_at=row.activity_at,
+            activity_is_receipt=row.activity_is_receipt,
+        )
+        for row in rows
+    }
 
 
 def pair_embedding_parked() -> ColumnElement[bool]:
@@ -1168,20 +1179,12 @@ async def search_pair_nodes(
     )
     # Record missing and parked under one snapshot before ranking. A later
     # repair or requeue cannot change what this search observed.
-    missing, parked = (
-        (
-            await connection.execute(
-                select(func.count(), func.count().filter(pair_embedding_parked()))
-                .select_from(memory_node)
-                .where(
-                    condition,
-                    ~vector_present,
-                )
-            )
-        )
-        .tuples()
-        .one()
+    totals = await connection.execute(
+        select(func.count(), func.count().filter(pair_embedding_parked()))
+        .select_from(memory_node)
+        .where(condition, ~vector_present)
     )
+    missing, parked = totals.tuples().one()
     new_candidates = and_(condition, node.id.not_in(exclude_ids))
     ordered, lexical_count, semantic_count = await _rank_search(
         connection,
@@ -1201,14 +1204,7 @@ async def search_pair_nodes(
         ),
     )
     ranked_ids = [identifier for _, identifier in ordered[: value.limit]]
-    rows = (
-        await connection.execute(
-            select(
-                node.id, node.text, node.activity_at, node.activity_is_receipt
-            ).where(node.id.in_(ranked_ids))
-        )
-    ).mappings()
-    nodes = {row["id"]: pair_candidate(row) for row in rows}
+    nodes = await pair_candidates(connection, node.id.in_(ranked_ids))
     result = PairSearchResult(
         nodes=(),
         lexical_candidates=lexical_count,
