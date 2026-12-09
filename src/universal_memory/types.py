@@ -218,7 +218,7 @@ class ParentRef(Closed):
 
 class ChatRef(Closed):
     kind: Literal["chat"] = "chat"
-    id: int = Field(gt=0, le=2**63 - 1)
+    id: int = Field(gt=0, le=2**53 - 1)
     offset: int = Field(default=0, ge=0, le=62)
     proof: str | None = Field(
         default=None, pattern=r"^[0-9a-f]{24}$", exclude_if=lambda value: value is None
