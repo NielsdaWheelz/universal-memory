@@ -206,11 +206,11 @@ async def collect_ready_view(
         raise MemoryError("unsupported") from None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _Snapshot:
     brief: ReadyView
-    full_ids: tuple[int, ...]
     grant: str
+    full_ids: tuple[int, ...] | None = None
 
 
 class MemoryStore:
@@ -431,13 +431,6 @@ class MemoryStore:
                     }
                 )
 
-            # Freeze identities, then load only the prose that could fit.
-            originals = await graph.graph_frontier_ids(
-                connection, cutoff=through, revision=revision
-            )
-            if sum(1 << level for _, level, _, _ in originals) != through:
-                raise MemoryError("unavailable")
-            full_ids = tuple(row[0] for row in originals)
             frontier = await graph.graph_brief_ids(
                 connection, cutoff=through, revision=revision
             )
@@ -563,7 +556,7 @@ class MemoryStore:
                     else:
                         low = mid + 1
                 view = brief(removal[low:])
-            snapshot = _Snapshot(view, full_ids, grant)
+            snapshot = _Snapshot(view, grant)
         self._snapshots[identifier] = snapshot
         if len(self._snapshots) > VIEW_SNAPSHOTS:
             self._snapshots.popitem(last=False)
@@ -605,13 +598,6 @@ class MemoryStore:
                 raise MemoryError("stale_view")
         b = snapshot.brief
         full = mode == "full"
-        length = (
-            len(snapshot.full_ids) + b.admitted_through - b.through
-            if full
-            else len(b.nodes) + len(b.recent)
-        )
-        if (offset and offset >= length) or (cursor and not full and offset == 0):
-            raise MemoryError("stale_view")
         nodes: list[Node] = []
         recent: list[Exchange] = []
         pending: list[LeafRef] = []
@@ -646,13 +632,28 @@ class MemoryStore:
                 )
             ):
                 raise MemoryError("stale_view")
+            if full and snapshot.full_ids is None:
+                originals = await graph.graph_frontier_ids(
+                    db, cutoff=b.through, revision=b.revision
+                )
+                if sum(1 << level for _, level, _, _ in originals) != b.through:
+                    raise MemoryError("unavailable")
+                snapshot.full_ids = tuple(row[0] for row in originals)
+            full_ids = snapshot.full_ids or ()
+            length = (
+                len(full_ids) + b.admitted_through - b.through
+                if full
+                else len(b.nodes) + len(b.recent)
+            )
+            if (offset and offset >= length) or (cursor and not full and offset == 0):
+                raise MemoryError("stale_view")
             while stop < length:
-                if full and stop < len(snapshot.full_ids):
-                    graph_id = snapshot.full_ids[stop]
+                if full and stop < len(full_ids):
+                    graph_id = full_ids[stop]
                     if graph_id not in batch:
                         batch = await graph.graph_nodes(
                             db,
-                            snapshot.full_ids[stop : stop + 64],
+                            full_ids[stop : stop + 64],
                             cutoff=b.through,
                             revision=b.revision,
                         )
@@ -660,15 +661,13 @@ class MemoryStore:
                         raise MemoryError("stale_view")
                     nodes.append(Node.from_graph(batch[graph_id]))
                 elif full:
-                    pending.append(
-                        LeafRef(position=b.through + stop - len(snapshot.full_ids))
-                    )
+                    pending.append(LeafRef(position=b.through + stop - len(full_ids)))
                 elif stop < len(b.nodes):
                     nodes.append(b.nodes[stop])
                 else:
                     recent.append(b.recent[stop - len(b.nodes)])
                 if self._page_size(page(stop + 1)) > VIEW_PAGE_BYTES:
-                    if full and stop >= len(snapshot.full_ids):
+                    if full and stop >= len(full_ids):
                         pending.pop()
                     elif not full and stop >= len(b.nodes):
                         recent.pop()
