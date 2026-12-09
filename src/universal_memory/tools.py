@@ -159,18 +159,11 @@ PAIR_SEARCH_SPEC = ToolSpec[PairSearchInput, PairSearchResult, MemoryToolFailure
     id=MEMORY_SEARCH_SPEC.id,
     summary="Search eligible memory nodes for the current pairing decision.",
     documentation=PromptDocument(
-        "Search by the current evidence and its most specific subject or identifiers. "
-        "Results contain only prior, unpaired, same-level nodes in this decision's "
-        "scope. The recent field offers up to two from the anchor's conversation, "
-        "newest first in preceding source order. For a parent this refers to its "
-        "rightmost original. Other originals in that parent can come from other "
-        "conversations. "
-        "The nodes field contains the ordinary ranked matches. Clipped text "
-        "shows only a prefix of the saved node. Use a shown id if the evidence "
-        "supports pairing. Rephrase "
-        "when the results are weak. Retryable missing embeddings may delay "
-        "an abstention. Parked entries remain searchable by keyword and recent "
-        "conversation position. The model may abstain with parked coverage. " + NOTICE
+        "Search eligible earlier groups of the same size using specific words or "
+        "identifiers. Each id appears once per choice. A clipped result shows a "
+        "prefix of the saved text. Activity is source dated unless marked as receipt "
+        "time. A completed search allows abstention once retryable embedding gaps "
+        "clear. Parked gaps still allow keyword matches and abstention. " + NOTICE
     ),
     input_type=PairSearchInput,
     success_type=PairSearchResult,

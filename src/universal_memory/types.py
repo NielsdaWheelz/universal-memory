@@ -1358,14 +1358,13 @@ class SearchResult(Closed):
 
 class PairSearchCandidate(Closed):
     id: str = Field(min_length=1, max_length=19, pattern=r"^[1-9][0-9]*$")
-    handle: str
-    level: int
     text: str
-    clipped: bool = False
+    clipped: bool
+    activity_at: AwareDatetime
+    activity_is_receipt: bool
 
 
 class PairSearchResult(Closed):
-    recent: tuple[PairSearchCandidate, ...] = Field(max_length=2)
     nodes: tuple[PairSearchCandidate, ...]
     lexical_candidates: int
     semantic_candidates: int

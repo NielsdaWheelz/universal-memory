@@ -647,9 +647,13 @@ async def record(
 _WINDOW_SCAN_LIMIT = 128
 
 
-def _fits(page: OpenPage | SearchResult, size: ResultSize) -> bool:
+def _fits(
+    page: OpenPage | SearchResult | PairSearchResult,
+    size: ResultSize,
+    maximum: int = RESULT_BYTES,
+) -> bool:
     wire = page.model_dump(mode="json")
-    return max(encoded_size(wire), size(wire)) <= RESULT_BYTES
+    return max(encoded_size(wire), size(wire)) <= maximum
 
 
 def preview(original: Record, allowance: int = PREVIEW_BYTES) -> Preview:
@@ -1122,68 +1126,18 @@ async def search(
     )
 
 
-async def _recent_pair_ids(
-    connection: AsyncConnection, condition: ColumnElement[bool], anchor_position: int
-) -> tuple[int, ...]:
-    node, leaf, source = memory_node.c, memory_leaf.c, source_record.c
-    anchor = (
-        select(source.conversation_id, source.sequence)
-        .select_from(
-            memory_leaf.join(source_record, source.id == leaf.source_record_id)
-        )
-        .where(leaf.position == anchor_position)
-        .subquery()
+def pair_candidate(
+    row: RowMapping, text_limit: int = NODE_HARD_BYTES
+) -> PairSearchCandidate:
+    saved = row["text"]
+    excerpt = clip_utf8(saved, text_limit)
+    return PairSearchCandidate(
+        id=str(row["id"]),
+        text=excerpt,
+        clipped=excerpt != saved,
+        activity_at=row["activity_at"],
+        activity_is_receipt=row["activity_is_receipt"],
     )
-    # The rightmost original locates the node in a conversation. For a summary,
-    # that endpoint says nothing about its other descendants.
-    return tuple(
-        await connection.scalars(
-            select(node.id)
-            .select_from(
-                source_record.join(memory_leaf, leaf.source_record_id == source.id)
-                .join(memory_node, node.last_position == leaf.position)
-                .join(anchor, source.conversation_id == anchor.c.conversation_id)
-            )
-            .where(condition, source.sequence < anchor.c.sequence)
-            .order_by(source.sequence.desc(), node.id.desc())
-            .limit(2)
-        )
-    )
-
-
-def _pair_result_fits(result: PairSearchResult, size: ResultSize) -> bool:
-    wire = result.model_dump(mode="json")
-    return max(encoded_size(wire), size(wire)) <= PAIR_SEARCH_RESULT_BYTES
-
-
-def _reserve_recent(
-    result: PairSearchResult,
-    recent: tuple[PairSearchCandidate, ...],
-    ranked: Sequence[PairSearchCandidate],
-    size: ResultSize,
-) -> PairSearchResult:
-    allowance = NODE_HARD_BYTES
-    while recent:
-        previews = tuple(
-            item.model_copy(update={"text": prefix, "clipped": prefix != item.text})
-            for item in recent
-            if (prefix := clip_utf8(item.text, allowance))
-        )
-        seen = {item.id for item in previews}
-        first_ranked = next((item for item in ranked if item.id not in seen), None)
-        proposed = result.model_copy(update={"recent": previews})
-        if first_ranked is not None:
-            probe = proposed.model_copy(update={"nodes": (first_ranked,)})
-        else:
-            probe = proposed
-        if _pair_result_fits(probe, size):
-            return proposed
-        if allowance > 64:
-            allowance //= 2
-        else:
-            recent = recent[:-1]
-            allowance = NODE_HARD_BYTES
-    return result
 
 
 def pair_embedding_parked() -> ColumnElement[bool]:
@@ -1203,7 +1157,7 @@ async def search_pair_nodes(
     model: str,
     size: ResultSize,
     *,
-    anchor_position: int,
+    exclude_ids: Sequence[int] = (),
 ) -> PairSearchResult:
     node = memory_node.c
     embedding = validate_embedding(vector)
@@ -1214,8 +1168,9 @@ async def search_pair_nodes(
         literal("node").label("store"),
         node.last_position.label("stored_at"),
     )
-    vector_present = and_(node.embedding_model == model, node.embedding.is_not(None))
-    semantic_scope = and_(condition, nonblank_text(node.match_text))
+    vector_present = and_(
+        node.embedding_model.is_not_distinct_from(model), node.embedding.is_not(None)
+    )
     # Record missing and parked under one snapshot before ranking. A later
     # repair or requeue cannot change what this search observed.
     missing, parked = (
@@ -1224,23 +1179,21 @@ async def search_pair_nodes(
                 select(func.count(), func.count().filter(pair_embedding_parked()))
                 .select_from(memory_node)
                 .where(
-                    semantic_scope,
-                    or_(
-                        node.embedding_model.is_distinct_from(model),
-                        node.embedding.is_(None),
-                    ),
+                    condition,
+                    ~vector_present,
                 )
             )
         )
         .tuples()
         .one()
     )
+    new_candidates = and_(condition, node.id.not_in(exclude_ids))
     ordered, lexical_count, semantic_count = await _rank_search(
         connection,
         (
             cast(
                 Select[tuple[object, ...]],
-                select(*columns, rank.label("rank")).where(condition, keyword),
+                select(*columns, rank.label("rank")).where(new_candidates, keyword),
             ),
         ),
         (
@@ -1248,58 +1201,31 @@ async def search_pair_nodes(
                 Select[tuple[object, ...]],
                 select(
                     *columns, node.embedding.cosine_distance(embedding).label("rank")
-                ).where(semantic_scope, vector_present),
+                ).where(new_candidates, vector_present),
             ),
         ),
     )
-    recent_ids = await _recent_pair_ids(connection, condition, anchor_position)
-    ranked_ids = [
-        cast(int, identifier)
-        for _, identifier in ordered[: value.limit + len(recent_ids)]
-    ]
+    ranked_ids = [identifier for _, identifier in ordered[: value.limit]]
     rows = (
         await connection.execute(
-            select(node.id, node.text, node.level, node.leaf_position).where(
-                node.id.in_((*recent_ids, *ranked_ids)), condition
-            )
+            select(
+                node.id, node.text, node.activity_at, node.activity_is_receipt
+            ).where(node.id.in_(ranked_ids))
         )
     ).mappings()
-    nodes = {
-        row["id"]: PairSearchCandidate(
-            id=str(row["id"]),
-            text=row["text"],
-            level=row["level"],
-            handle=f"parent:{row['id']}"
-            if row["leaf_position"] is None
-            else f"leaf:{row['leaf_position']}",
-        )
-        for row in rows
-    }
+    nodes = {row["id"]: pair_candidate(row, PREVIEW_BYTES) for row in rows}
     result = PairSearchResult(
-        recent=(),
         nodes=(),
         lexical_candidates=lexical_count,
         semantic_candidates=semantic_count,
         retryable_missing_embeddings=missing - parked,
         parked_embeddings=parked,
     )
-    ranked = tuple(
-        nodes[identifier] for identifier in ranked_ids if identifier in nodes
-    )
-    result = _reserve_recent(
-        result,
-        tuple(nodes[identifier] for identifier in recent_ids if identifier in nodes),
-        ranked,
-        size,
-    )
-    seen = {item.id for item in result.recent}
-    for candidate in ranked:
-        if candidate.id in seen:
-            continue
-        if len(result.nodes) == value.limit:
-            break
-        proposed = result.model_copy(update={"nodes": (*result.nodes, candidate)})
-        if not _pair_result_fits(proposed, size):
+    for identifier in ranked_ids:
+        proposed = result.model_copy(
+            update={"nodes": (*result.nodes, nodes[identifier])}
+        )
+        if not _fits(proposed, size, PAIR_SEARCH_RESULT_BYTES):
             break
         result = proposed
     return result
