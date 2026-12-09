@@ -258,6 +258,11 @@ memory_node = Table(
     ),
     Column("first_position", BigInteger, nullable=False),
     Column("last_position", BigInteger, nullable=False),
+    Column("conversation_id", UUID(as_uuid=True), ForeignKey("source_conversation.id")),
+    Column("first_sequence", BigInteger),
+    Column("start_slot", BigInteger),
+    Column("activity_at", DateTime(timezone=True), nullable=False),
+    Column("activity_is_receipt", Boolean, nullable=False),
     Column("text", Text, nullable=False),
     Column("match_text", Text, nullable=False),
     Column("embedding", vector),
@@ -269,6 +274,14 @@ memory_node = Table(
         "AND leaf_position = first_position AND leaf_position = last_position) "
         "OR (level > 0 AND leaf_position IS NULL))",
         name="shape",
+    ),
+    CheckConstraint(
+        "(conversation_id IS NULL AND first_sequence IS NULL AND start_slot IS NULL) "
+        "OR "
+        "(conversation_id IS NOT NULL AND first_sequence IS NOT NULL "
+        "AND first_sequence >= 0 AND (start_slot IS NULL OR "
+        "(start_slot >= 0 AND start_slot % (1::bigint << level) = 0)))",
+        name="origin",
     ),
     CheckConstraint(
         f"length(btrim(text)) > 0 AND octet_length(text) <= {NODE_HARD_BYTES} "
@@ -298,6 +311,7 @@ memory_compaction_work = Table(
         "leaf_position", BigInteger, ForeignKey("memory_leaf.position"), unique=True
     ),
     Column("node_id", BigInteger, ForeignKey("memory_node.id")),
+    Column("start_slot", BigInteger),
     Column("state", Text, nullable=False, server_default=text("'pending'")),
     Column("attempts", Integer, nullable=False, server_default=text("0")),
     Column("error", Text),
@@ -319,6 +333,9 @@ memory_compaction_work = Table(
     ),
     CheckConstraint(
         "state IN ('pending', 'done', 'failed') AND attempts >= 0", name="state"
+    ),
+    CheckConstraint(
+        "start_slot IS NULL OR (kind = 'leaf' AND start_slot >= 0)", name="start_slot"
     ),
 )
 memory_state = Table(
@@ -406,6 +423,14 @@ for table in (memory_log, memory_summary, source_record):
         )
 Index("ix_memory_leaf_source", memory_leaf.c.source_record_id)
 Index("ix_memory_node_level_id", memory_node.c.level, memory_node.c.id)
+Index(
+    "uq_memory_node_ordinary_block",
+    memory_node.c.conversation_id,
+    memory_node.c.level,
+    memory_node.c.start_slot,
+    unique=True,
+    postgresql_where=memory_node.c.start_slot.is_not(None),
+)
 Index(
     "ix_memory_compaction_work_due",
     memory_compaction_work.c.kind,

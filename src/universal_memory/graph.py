@@ -2,18 +2,38 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import cast
+from uuid import UUID
 
 from llm_tools import prompt_json_text
-from sqlalchemy import and_, exists, func, select
+from sqlalchemy import BigInteger, and_, exists, func, literal, select
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncConnection
-from sqlalchemy.sql import Select
+from sqlalchemy.sql import ColumnElement, Select
 
 from .policy import COMPACT_UPPER_BYTES
-from .schema import memory_leaf, memory_log, memory_node, memory_node_child
+from .schema import (
+    memory_leaf,
+    memory_log,
+    memory_node,
+    memory_node_child,
+    nonblank_text,
+)
 
 type ViewSize = Callable[[str], int]
+
+
+@dataclass(frozen=True, slots=True)
+class SingleSource:
+    conversation_id: UUID
+    first_sequence: int
+
+
+@dataclass(frozen=True, slots=True)
+class OrdinaryBlock(SingleSource):
+    start_slot: int
+
 
 _NODE_FIELDS = (
     memory_node.c.id,
@@ -22,6 +42,12 @@ _NODE_FIELDS = (
     memory_node.c.last_position,
     memory_node.c.leaf_position,
     memory_node.c.text,
+    memory_node.c.match_text,
+    memory_node.c.conversation_id,
+    memory_node.c.first_sequence,
+    memory_node.c.start_slot,
+    memory_node.c.activity_at,
+    memory_node.c.activity_is_receipt,
 )
 
 
@@ -33,6 +59,10 @@ class GraphNode:
     last_position: int
     leaf_position: int | None
     text: str
+    match_text: str
+    origin: SingleSource | None
+    activity_at: datetime
+    activity_is_receipt: bool
 
     @property
     def count(self) -> int:
@@ -46,6 +76,16 @@ class GraphNode:
 
 
 def graph_entry(row: RowMapping) -> GraphNode:
+    origin = None
+    if row["conversation_id"] is not None:
+        chat = cast(UUID, row["conversation_id"])
+        sequence = cast(int, row["first_sequence"])
+        slot = cast(int | None, row["start_slot"])
+        origin = (
+            SingleSource(chat, sequence)
+            if slot is None
+            else OrdinaryBlock(chat, sequence, slot)
+        )
     return GraphNode(
         cast(int, row["id"]),
         cast(int, row["level"]),
@@ -53,6 +93,10 @@ def graph_entry(row: RowMapping) -> GraphNode:
         cast(int, row["last_position"]),
         cast(int | None, row["leaf_position"]),
         cast(str, row["text"]),
+        cast(str, row["match_text"]),
+        origin,
+        cast(datetime, row["activity_at"]),
+        cast(bool, row["activity_is_receipt"]),
     )
 
 
@@ -86,6 +130,118 @@ async def graph_node(
     return (await graph_nodes(connection, (id,), cutoff=cutoff, revision=revision)).get(
         id
     )
+
+
+def free_node(id: ColumnElement[int] | int, revision: int) -> ColumnElement[bool]:
+    return ~exists().where(
+        memory_node_child.c.child_id == id, memory_node_child.c.parent_id <= revision
+    ).correlate(memory_node)
+
+
+def pairable() -> ColumnElement[bool]:
+    return and_(
+        nonblank_text(memory_node.c.match_text),
+        (memory_node.c.level > 0) | memory_node.c.start_slot.is_(None),
+    )
+
+
+def semantic_peers(
+    anchor: GraphNode, cutoff: int, revision: int
+) -> ColumnElement[bool]:
+    node = memory_node.c
+    sibling_table = memory_node.alias("fixed_sibling")
+    sibling = sibling_table.c
+    edge = memory_node_child.alias("sibling_parent").c
+    width = literal(1, BigInteger).bitwise_lshift(node.level)
+    fixed_ready = (
+        exists()
+        .where(
+            sibling.conversation_id == node.conversation_id,
+            sibling.level == node.level,
+            sibling.start_slot == node.start_slot.bitwise_xor(width),
+            sibling.id <= revision,
+            sibling.last_position < cutoff,
+            ~exists()
+            .where(edge.child_id == sibling.id, edge.parent_id <= revision)
+            .correlate(sibling_table),
+        )
+        .correlate(memory_node)
+    )
+    return and_(
+        node.id < anchor.id,
+        node.level == anchor.level,
+        node.last_position < cutoff,
+        pairable(),
+        free_node(node.id, revision),
+        ~fixed_ready,
+    )
+
+
+async def fixed_sibling(
+    connection: AsyncConnection, node: GraphNode, cutoff: int, revision: int
+) -> GraphNode | None:
+    block = node.origin
+    if not isinstance(block, OrdinaryBlock):
+        return None
+    row = (
+        (
+            await connection.execute(
+                select(*_NODE_FIELDS).where(
+                    memory_node.c.conversation_id == block.conversation_id,
+                    memory_node.c.level == node.level,
+                    memory_node.c.start_slot == (block.start_slot ^ node.count),
+                    memory_node.c.id <= revision,
+                    memory_node.c.last_position < cutoff,
+                    free_node(memory_node.c.id, revision),
+                )
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+    return None if row is None else graph_entry(row)
+
+
+def parent_origin(
+    left: GraphNode, right: GraphNode, *, fixed: bool
+) -> SingleSource | None:
+    a, b = left.origin, right.origin
+    if a is None or b is None or a.conversation_id != b.conversation_id:
+        return None
+    first_sequence = min(a.first_sequence, b.first_sequence)
+    if fixed:
+        assert isinstance(a, OrdinaryBlock)
+        return OrdinaryBlock(a.conversation_id, first_sequence, a.start_slot)
+    return SingleSource(a.conversation_id, first_sequence)
+
+
+async def preceding_group(
+    connection: AsyncConnection, position: int, before: int, revision: int
+) -> GraphNode | None:
+    ancestor = (
+        select(memory_node.c.id)
+        .where(memory_node.c.leaf_position == position, memory_node.c.id <= revision)
+        .cte(recursive=True)
+    )
+    ancestor = ancestor.union_all(
+        select(memory_node.c.id)
+        .join(memory_node_child, memory_node_child.c.parent_id == memory_node.c.id)
+        .join(ancestor, ancestor.c.id == memory_node_child.c.child_id)
+        .where(memory_node.c.last_position < before, memory_node.c.id <= revision)
+    )
+    row = (
+        (
+            await connection.execute(
+                select(*_NODE_FIELDS)
+                .where(memory_node.c.id.in_(select(ancestor.c.id)))
+                .order_by(memory_node.c.level.desc())
+                .limit(1)
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+    return None if row is None else graph_entry(row)
 
 
 async def graph_edges(

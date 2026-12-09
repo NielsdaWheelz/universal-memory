@@ -225,6 +225,7 @@ class Completion(unittest.IsolatedAsyncioTestCase):
                     break
                 if batch.tasks and batch.tasks[0].kind == "select":
                     (task,) = batch.tasks
+                    assert task.kind == "select"
                     result = await tree.search_pair(
                         connection,
                         task.work_id,
