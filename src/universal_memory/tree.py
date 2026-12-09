@@ -14,6 +14,7 @@ from sqlalchemy import (
     exists,
     func,
     insert,
+    literal,
     or_,
     select,
     update,
@@ -26,18 +27,22 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from .archive import lock_state
 from .graph import (
-    GraphNode as GraphNode,
-)
-from .graph import (
+    ChatSnapshot,
     OrdinaryBlock,
     SingleSource,
+    chat_bound,
     compaction_context,
     fixed_sibling,
     graph_entry,
+    latest_chat_snapshot,
+    native_blocks,
     pairable,
     parent_origin,
     preceding_group,
     semantic_peers,
+)
+from .graph import (
+    GraphNode as GraphNode,
 )
 from .graph import (
     ViewSize as ViewSize,
@@ -121,7 +126,7 @@ class _WorkInput:
 
 @dataclass(frozen=True, slots=True)
 class CompressionTask(_WorkInput):
-    kind: Literal["leaf", "merge"]
+    kind: Literal["leaf", "snapshot", "merge"]
     publish_cutoff: int | None
     fixed: bool
 
@@ -204,6 +209,7 @@ def _bound(total: int, cutoff: int | None) -> int:
 def _work_at_cutoff(cutoff: int):
     return or_(
         memory_compaction_work.c.leaf_position < cutoff,
+        memory_compaction_work.c.snapshot_position < cutoff,
         memory_node.c.last_position < cutoff,
     )
 
@@ -393,6 +399,129 @@ async def _discover_leaves(
         update(memory_state)
         .where(memory_state.c.id == 1)
         .values(leaf_scheduled_through=stop)
+    )
+    return True
+
+
+_UNPLANNED_CHAT_SNAPSHOTS = """
+    WITH ends AS (
+        SELECT DISTINCT ON (n.conversation_id)
+            n.conversation_id, n.leaf_position AS position
+        FROM memory_node n
+        JOIN memory_leaf l ON l.position = n.leaf_position
+        JOIN source_record r ON r.id = l.source_record_id
+        WHERE n.start_slot IS NOT NULL AND n.leaf_position < :cutoff
+            AND r.part + 1 = r.part_count
+        ORDER BY n.conversation_id, n.start_slot DESC
+    )
+    SELECT e.position
+    FROM ends e
+    WHERE NOT EXISTS (
+        SELECT 1 FROM memory_node_child WHERE chat_id = e.conversation_id
+    ) AND NOT EXISTS (
+        SELECT 1 FROM memory_compaction_work WHERE snapshot_position = e.position
+    ) AND NOT EXISTS (
+        SELECT 1 FROM memory_compaction_work w
+        JOIN memory_node n ON n.leaf_position = w.snapshot_position
+        WHERE w.kind = 'snapshot' AND w.state = 'pending'
+            AND n.conversation_id = e.conversation_id
+    ) AND NOT EXISTS (
+        SELECT 1 FROM memory_compaction_work w
+        JOIN memory_node n ON n.id = w.node_id
+        WHERE w.kind = 'pair' AND w.state <> 'done'
+            AND n.conversation_id = e.conversation_id
+            AND n.start_slot IS NOT NULL AND n.last_position <= e.position
+    )
+"""
+
+
+async def _discover_chat_snapshots(connection: AsyncConnection, cutoff: int) -> bool:
+    queued = await connection.execute(
+        sql(f"""
+        INSERT INTO memory_compaction_work (kind, snapshot_position)
+        SELECT 'snapshot', position FROM ({_UNPLANNED_CHAT_SNAPSHOTS}) due
+        ORDER BY position
+        ON CONFLICT (snapshot_position) DO NOTHING
+        """),
+        {"cutoff": cutoff},
+    )
+    return queued.rowcount > 0
+
+
+async def _snapshot_input(
+    connection: AsyncConnection, position: int, revision: int, role_revision: str
+) -> dict[str, object]:
+    node = memory_node.c
+    end = (
+        await connection.execute(
+            select(node.conversation_id, node.start_slot, node.first_sequence).where(
+                node.leaf_position == position, node.start_slot.is_not(None)
+            )
+        )
+    ).one()
+    count = cast(int, end.start_slot) + 1
+    blocks = await native_blocks(
+        connection, end.conversation_id, count, position + 1, revision
+    )
+    if sum(block.count for block in blocks) != count:
+        raise MemoryError("source_conflict")
+    initial, *remaining = blocks
+    assert initial.origin is not None
+    latest = max(
+        blocks, key=lambda node: (node.activity_at, not node.activity_is_receipt)
+    )
+    packet: dict[str, object] = {
+        "phase": "snapshot",
+        "source": initial.text,
+        "match_text": initial.match_text,
+        "has_words": bool(initial.match_text),
+        "children": cast(list[str], []),
+        "context": f"whole-chat first block {initial.handle}",
+        "context_through": str(position + 1),
+        "source_through": str(position + 1),
+        "chat_revision": str(revision),
+        "chat_part_count": str(count),
+        "chat_id": str(end.conversation_id),
+        "chat_end_sequence": str(end.first_sequence),
+        "chat_first_sequence": str(initial.origin.first_sequence),
+        "chat_first_position": str(initial.first_position),
+        "chat_activity_at": latest.activity_at.isoformat(),
+        "chat_activity_is_receipt": latest.activity_is_receipt,
+        "remaining": [str(block.id) for block in remaining],
+        "role_revision": role_revision,
+    }
+    await _fold_snapshot(
+        connection, packet, initial.text, initial.match_text, initial.handle
+    )
+    return packet
+
+
+async def _fold_snapshot(
+    connection: AsyncConnection,
+    packet: dict[str, object],
+    text: str,
+    match_text: str,
+    prior_handle: str,
+) -> bool:
+    remaining = cast(list[str], packet["remaining"])
+    if not remaining:
+        return False
+    block = await graph_node(
+        connection,
+        int(remaining[0]),
+        cutoff=int(cast(str, packet["source_through"])),
+        revision=int(cast(str, packet["chat_revision"])),
+    )
+    if block is None:
+        raise MemoryError("source_conflict")
+    source = text + "\n" + block.text
+    words = "\n".join(value for value in (match_text, block.match_text) if value)
+    packet.update(
+        source=source,
+        context=f"{prior_handle}. following fixed block {block.handle}.",
+        has_words=bool(words),
+        match_text=words if utf8_size(source) <= NODE_HARD_BYTES else "",
+        remaining=remaining[1:],
     )
     return True
 
@@ -616,7 +745,11 @@ async def _stage_selection(
                 packet={"phase": "structural", "reason": "empty"},
             )
             return None
-        context, selected = await _thread_context(connection, anchor, cutoff, revision)
+        context, selected = (
+            await _thread_context(connection, anchor, cutoff, revision)
+            if anchor.domain == "shared"
+            else ("", None)
+        )
         alternatives = selected is None or await connection.scalar(
             select(exists().where(eligible, memory_node.c.id != int(selected.id)))
         )
@@ -801,7 +934,14 @@ async def complete_pair_choice(
         chosen = await graph_node(
             connection, partner_id, cutoff=cutoff, revision=revision
         )
-        if chosen is None or chosen.level != anchor.level or chosen.id >= anchor.id:
+        if (
+            chosen is None
+            or chosen.level != anchor.level
+            or chosen.id >= anchor.id
+            or chosen.domain != anchor.domain
+            or anchor.domain == "ordinary"
+            or (anchor.snapshot is not None and chosen.origin == anchor.origin)
+        ):
             raise MemoryError("invalid_input")
     roots = (anchor.id,) if chosen is None else (anchor.id, chosen.id)
     if not await _unconsumed(connection, roots):
@@ -880,7 +1020,13 @@ async def _stage_work(
     position = cast(int | None, row["leaf_position"])
     children: tuple[GraphNode, ...] = ()
     fixed = False
-    if position is not None:
+    snapshot_position = cast(int | None, row["snapshot_position"])
+    if snapshot_position is not None:
+        if packet is None or packet["role_revision"] != role_revision:
+            packet = await _snapshot_input(
+                connection, snapshot_position, revision, role_revision
+            )
+    elif position is not None:
         if packet is None or packet["role_revision"] != role_revision:
             original = await _leaf_record(connection, position)
             source = _render_leaf_source(original)
@@ -909,14 +1055,31 @@ async def _stage_work(
         if anchor is None:
             raise MemoryError("source_conflict")
         sibling = await fixed_sibling(connection, anchor, cutoff, revision)
-        if (
-            not await _unconsumed(connection, (anchor_id,))
-            or (sibling is not None and sibling.id > anchor_id)
-            or (
-                sibling is None
-                and anchor.level == 0
-                and isinstance(anchor.origin, OrdinaryBlock)
+        obsolete = False
+        if anchor.snapshot is not None:
+            assert anchor.origin is not None
+            obsolete = not anchor.match_text or bool(
+                await connection.scalar(
+                    select(
+                        exists().where(
+                            memory_node.c.id == anchor.id,
+                            or_(
+                                chat_bound(
+                                    anchor.origin.conversation_id, cutoff, revision
+                                ),
+                                ~latest_chat_snapshot(cutoff, revision)
+                                if packet is None
+                                else literal(False),
+                            ),
+                        )
+                    )
+                )
             )
+        if (
+            obsolete
+            or not await _unconsumed(connection, (anchor_id,))
+            or (sibling is not None and sibling.id > anchor_id)
+            or (sibling is None and anchor.domain == "ordinary")
         ):
             await _change_work(
                 connection,
@@ -1012,7 +1175,11 @@ async def _stage_work(
         claim,
         attempts,
         diagnostic,
-        "leaf" if position is not None else "merge",
+        "snapshot"
+        if snapshot_position is not None
+        else "leaf"
+        if position is not None
+        else "merge",
         publish_cutoff,
         fixed,
     )
@@ -1036,7 +1203,7 @@ async def next_compaction(
         select(work)
         .outerjoin(memory_node, memory_node.c.id == work.c.node_id)
         .where(
-            work.c.kind.in_(("leaf", "pair")),
+            work.c.kind.in_(("leaf", "snapshot", "pair")),
             work.c.state == "pending",
             work.c.due <= now,
             _compaction_at_cutoff(bound),
@@ -1045,11 +1212,19 @@ async def next_compaction(
         .limit(COMPACTION_BATCH_SIZE)
         .with_for_update(of=work, skip_locked=True)
     )
-    rows = (await connection.execute(query)).mappings().all()
+    local_work = query.where(memory_node.c.chat_part_count.is_(None))
+    rows = (await connection.execute(local_work)).mappings().all()
     if not rows:
-        if not await _discover_leaves(connection, state, bound):
+        if await _discover_leaves(
+            connection, state, bound
+        ) or await _discover_chat_snapshots(
+            connection, min(bound, cast(int, state["view_through"]))
+        ):
+            rows = (await connection.execute(local_work)).mappings().all()
+        else:
+            rows = (await connection.execute(query)).mappings().all()
+        if not rows:
             return None
-        rows = (await connection.execute(query)).mappings().all()
     revision = await graph_revision(connection)
     copies: list[CompressionTask] = []
     progressed = False
@@ -1084,10 +1259,12 @@ async def _store_node(
     last: int,
     text: str,
     match_text: str,
-    children: tuple[int, ...],
+    children: tuple[GraphNode, ...],
     origin: SingleSource | None,
     activity_at: datetime,
     activity_is_receipt: bool,
+    chat_part_count: int | None,
+    snapshot: ChatSnapshot | None,
 ) -> GraphNode:
     row = (
         (
@@ -1109,6 +1286,9 @@ async def _store_node(
                     else None,
                     activity_at=activity_at,
                     activity_is_receipt=activity_is_receipt,
+                    chat_part_count=chat_part_count,
+                    chat_end_sequence=snapshot.end_sequence if snapshot else None,
+                    chat_revision=snapshot.revision if snapshot else None,
                     text=text,
                     match_text=match_text,
                 )
@@ -1123,12 +1303,19 @@ async def _store_node(
         await connection.execute(
             insert(memory_node_child),
             [
-                {"child_id": child, "parent_id": node.id, "side": side}
+                {
+                    "child_id": child.id,
+                    "parent_id": node.id,
+                    "side": side,
+                    "chat_id": child.origin.conversation_id
+                    if child.snapshot is not None and child.origin is not None
+                    else None,
+                }
                 for side, child in enumerate(children)
             ],
         )
     work = [{"kind": "pair", "node_id": node.id}]
-    if match_text and (level != 0 or not isinstance(origin, OrdinaryBlock)):
+    if match_text and node.domain != "ordinary":
         work.append({"kind": "embedding", "node_id": node.id})
     await connection.execute(insert(memory_compaction_work), work)
     return node
@@ -1148,47 +1335,16 @@ async def complete_compaction(
     state = await lock_state(connection)
     admitted = cast(int, state["leaf_count"])
     revision = await graph_revision(connection)
-    # Lock any settled work we might need to re-arm in the same order as claims.
-    rearm: set[int] = set()
-    for task in tasks:
-        if task.kind != "merge" or task.fixed:
-            continue
-        for child in task.children:
-            sibling = await fixed_sibling(
-                connection, child, _bound(admitted, task.publish_cutoff), revision
-            )
-            if sibling is not None and await _unconsumed(connection, (child.id,)):
-                rearm.add(max(child.id, sibling.id))
     work = memory_compaction_work
     rows = (
-        (
-            await connection.execute(
-                select(work)
-                .where(
-                    or_(
-                        work.c.id.in_(task.work_id for task in tasks),
-                        and_(
-                            work.c.kind == "pair",
-                            work.c.node_id.in_(rearm),
-                            work.c.state == "done",
-                        ),
-                    )
-                )
-                .order_by(work.c.id)
-                .with_for_update()
-            )
+        await connection.execute(
+            select(work)
+            .where(work.c.id.in_(task.work_id for task in tasks))
+            .order_by(work.c.id)
+            .with_for_update()
         )
-        .mappings()
-        .all()
-    )
+    ).mappings()
     by_id = {row["id"]: row for row in rows}
-    settled = [
-        row["id"]
-        for row in rows
-        if row["node_id"] in rearm
-        and row["state"] == "done"
-        and row["result_node_id"] is None
-    ]
     reset = {
         "packet": None,
         "claim": None,
@@ -1196,10 +1352,6 @@ async def complete_compaction(
         "attempts": 0,
         "due": datetime.now(UTC),
     }
-    if settled:
-        await connection.execute(
-            update(work).where(work.c.id.in_(settled)).values(state="pending", **reset)
-        )
     accepted: list[GraphNode] = []
     leaves = False
     for task in tasks:
@@ -1234,10 +1386,45 @@ async def complete_compaction(
         text = bounded_text(
             source if copied else results[task.work_id].strip(), NODE_HARD_BYTES
         )
+        match_text = (
+            cast(str, packet["match_text"])
+            if copied
+            else text
+            if packet["has_words"]
+            else ""
+        )
         ids = tuple(int(value) for value in cast(list[str], packet["children"]))
         position = cast(int | None, row["leaf_position"])
+        snapshot_position = cast(int | None, row["snapshot_position"])
         origin: SingleSource | None = None
-        if position is not None:
+        bound_children: tuple[GraphNode, ...] = ()
+        snapshot = None
+        chat_part_count = None
+        if snapshot_position is not None:
+            if await _fold_snapshot(
+                connection, packet, text, match_text, "synopsis of earlier fixed blocks"
+            ):
+                await _change_work(
+                    connection, task.work_id, **(reset | {"packet": packet})
+                )
+                continue
+            snapshot = ChatSnapshot(
+                int(cast(str, packet["chat_end_sequence"])),
+                int(cast(str, packet["chat_revision"])),
+            )
+            origin = SingleSource(
+                UUID(cast(str, packet["chat_id"])),
+                int(cast(str, packet["chat_first_sequence"])),
+            )
+            chat_part_count = int(cast(str, packet["chat_part_count"]))
+            activity_at = datetime.fromisoformat(cast(str, packet["chat_activity_at"]))
+            activity_is_receipt = cast(bool, packet["chat_activity_is_receipt"])
+            level, first, last = (
+                0,
+                int(cast(str, packet["chat_first_position"])),
+                snapshot_position,
+            )
+        elif position is not None:
             original = await _leaf_record(connection, position)
             chat, seq = (
                 cast(UUID | None, original["conversation_id"]),
@@ -1265,7 +1452,12 @@ async def complete_compaction(
             if len(ids) != 2 or len(children) != 2:
                 raise MemoryError("source_conflict")
             left, right = (children[id] for id in ids)
-            if left.level != right.level or left.first_position > right.first_position:
+            bound_children = (left, right)
+            if (
+                left.level != right.level
+                or left.domain != right.domain
+                or (left.first_position, left.id) > (right.first_position, right.id)
+            ):
                 raise MemoryError("source_conflict")
             decision = cast(dict[str, object], packet["decision"])
             fixed = decision["kind"] == "fixed"
@@ -1286,23 +1478,32 @@ async def complete_compaction(
                 if (
                     partner not in issued
                     or {anchor.id, int(partner)} != set(ids)
-                    or (anchor.level == 0 and isinstance(anchor.origin, OrdinaryBlock))
+                    or anchor.domain == "ordinary"
                 ):
                     raise MemoryError("source_conflict")
-                valid = (
-                    bool(
+                valid = bool(
+                    await connection.scalar(
+                        select(
+                            exists().where(
+                                memory_node.c.id == int(partner),
+                                semantic_peers(
+                                    anchor, live_bound, revision, latest=False
+                                ),
+                            )
+                        )
+                    )
+                )
+                if valid and anchor.snapshot is not None:
+                    assert anchor.origin is not None
+                    valid = not bool(
                         await connection.scalar(
                             select(
-                                exists().where(
-                                    memory_node.c.id == int(partner),
-                                    semantic_peers(anchor, live_bound, revision),
+                                chat_bound(
+                                    anchor.origin.conversation_id, live_bound, revision
                                 )
                             )
                         )
                     )
-                    and await fixed_sibling(connection, anchor, live_bound, revision)
-                    is None
-                )
             if not valid:
                 await _change_work(connection, task.work_id, **reset)
                 continue
@@ -1312,6 +1513,8 @@ async def complete_compaction(
                 max(left.last_position, right.last_position),
             )
             origin = parent_origin(left, right, fixed=fixed)
+            if left.domain == "chat":
+                chat_part_count = left.count + right.count
             recent = max(
                 (left, right),
                 key=lambda node: (node.activity_at, not node.activity_is_receipt),
@@ -1320,13 +1523,6 @@ async def complete_compaction(
                 recent.activity_at,
                 recent.activity_is_receipt,
             )
-        match_text = (
-            cast(str, packet["match_text"])
-            if copied
-            else text
-            if packet["has_words"]
-            else ""
-        )
         node = await _store_node(
             connection,
             level=level,
@@ -1335,10 +1531,12 @@ async def complete_compaction(
             last=last,
             text=text,
             match_text=match_text,
-            children=ids,
+            children=bound_children,
             origin=origin,
             activity_at=activity_at,
             activity_is_receipt=activity_is_receipt,
+            chat_part_count=chat_part_count,
+            snapshot=snapshot,
         )
         revision = node.id
         await _change_work(
@@ -1705,17 +1903,20 @@ async def compaction_due(
         scope = or_(
             scope, and_(work.c.kind == "embedding", _cutover_embedding_roots(bound))
         )
-    return cast(
+    due = cast(
         datetime | None,
         await connection.scalar(
             select(func.min(work.c.due))
             .outerjoin(memory_node, memory_node.c.id == work.c.node_id)
-            .where(
-                work.c.state == "pending",
-                scope,
-            )
+            .where(work.c.state == "pending", scope)
         ),
     )
+    if due is None and await connection.scalar(
+        sql(f"SELECT EXISTS ({_UNPLANNED_CHAT_SNAPSHOTS})"),
+        {"cutoff": min(bound, cast(int, state["view_through"]))},
+    ):
+        return datetime.now(UTC)
+    return due
 
 
 class CompactionStatus(TypedDict):
@@ -1743,7 +1944,7 @@ async def compaction_status(
     ).tuples()
     counts = {
         kind: {"pending": 0, "failed": 0, "done": 0}
-        for kind in ("leaf", "embedding", "pair")
+        for kind in ("leaf", "snapshot", "embedding", "pair")
     }
     for kind, status, count in grouped:
         counts[kind][status] = int(count)
@@ -1753,7 +1954,9 @@ async def compaction_status(
                 select(
                     work.c.id,
                     work.c.kind,
-                    work.c.leaf_position,
+                    func.coalesce(work.c.leaf_position, work.c.snapshot_position).label(
+                        "leaf_position"
+                    ),
                     work.c.node_id,
                     work.c.attempts,
                     work.c.error,
@@ -1798,7 +2001,9 @@ async def verify_pairing(connection: AsyncConnection, cutoff: int) -> dict[str, 
             )
         )
     )
-    if awaiting:
+    if awaiting or await connection.scalar(
+        sql(f"SELECT EXISTS ({_UNPLANNED_CHAT_SNAPSHOTS})"), {"cutoff": bound}
+    ):
         raise MemoryError("compaction_blocked")
     exact = int(
         await connection.scalar(
@@ -1832,7 +2037,39 @@ async def verify_pairing(connection: AsyncConnection, cutoff: int) -> dict[str, 
         """),
         {"bound": bound},
     )
-    if invalid_leaves:
+    if invalid_leaves or await connection.scalar(
+        sql("""
+            SELECT EXISTS (
+                SELECT FROM memory_node n
+                JOIN LATERAL (
+                    SELECT count(*) AS parts, min(l.position) AS first,
+                        max(l.position) AS last, max(r.sequence) AS end_sequence
+                    FROM source_record r
+                    JOIN memory_leaf l ON l.source_record_id = r.id
+                    JOIN memory_node leaf ON leaf.leaf_position = l.position
+                    WHERE r.conversation_id = n.conversation_id
+                        AND r.sequence <= n.chat_end_sequence
+                        AND leaf.id <= n.chat_revision
+                ) prefix ON true
+                WHERE n.chat_end_sequence IS NOT NULL AND n.last_position < :bound AND (
+                    prefix.parts <> n.chat_part_count
+                    OR prefix.first <> n.first_position
+                    OR prefix.last <> n.last_position
+                    OR prefix.end_sequence <> n.chat_end_sequence
+                    OR n.chat_revision >= n.id
+                    OR NOT EXISTS (
+                        SELECT FROM memory_leaf l
+                        JOIN source_record r ON r.id = l.source_record_id
+                        JOIN memory_compaction_work w
+                            ON w.snapshot_position = l.position
+                        WHERE l.position = n.last_position AND r.part + 1 = r.part_count
+                            AND w.state = 'done' AND w.result_node_id = n.id
+                    )
+                )
+            )
+        """),
+        {"bound": bound},
+    ):
         raise MemoryError("source_conflict")
     invalid = await connection.scalar(
         sql("""
@@ -1869,6 +2106,15 @@ async def verify_pairing(connection: AsyncConnection, cutoff: int) -> dict[str, 
                     OR (n.level > 0 AND (
                         a.id IS NULL OR b.id IS NULL
                         OR a.level <> n.level - 1 OR b.level <> n.level - 1
+                        OR (a.chat_part_count IS NULL) <> (b.chat_part_count IS NULL)
+                        OR n.chat_part_count IS DISTINCT FROM
+                            a.chat_part_count + b.chat_part_count
+                        OR ea.chat_id IS DISTINCT FROM CASE
+                            WHEN a.chat_end_sequence IS NOT NULL
+                            THEN a.conversation_id END
+                        OR eb.chat_id IS DISTINCT FROM CASE
+                            WHEN b.chat_end_sequence IS NOT NULL
+                            THEN b.conversation_id END
                         OR a.first_position <> n.first_position
                         OR a.first_position > b.first_position
                         OR n.last_position <> greatest(a.last_position, b.last_position)
@@ -1895,8 +2141,7 @@ async def verify_pairing(connection: AsyncConnection, cutoff: int) -> dict[str, 
                             WHEN 'model' THEN
                                 n.start_slot IS NOT NULL OR receipt.node_id <=
                                     (expected.decision ->> 'partner')::bigint
-                                OR (a.level = 0 AND (a.start_slot IS NOT NULL
-                                    OR b.start_slot IS NOT NULL))
+                                OR a.start_slot IS NOT NULL OR b.start_slot IS NOT NULL
                                 OR expected.decision ->> 'input_digest' IS NULL
                                 OR NOT (
                                     coalesce(expected.decision ->> 'preferred'
@@ -1923,19 +2168,23 @@ async def verify_pairing(connection: AsyncConnection, cutoff: int) -> dict[str, 
         raise MemoryError("pairing_parked_embeddings")
     if embeddings["retryable_missing"]:
         raise MemoryError("pairing_index_pending")
-    parents = int(
-        await connection.scalar(
-            select(func.count())
-            .select_from(node)
-            .where(node.c.last_position < bound, node.c.level > 0)
+    parents, snapshots = (
+        (
+            await connection.execute(
+                select(
+                    func.count().filter(node.c.level > 0),
+                    func.count().filter(node.c.chat_end_sequence.is_not(None)),
+                ).where(node.c.last_position < bound)
+            )
         )
-        or 0
+        .tuples()
+        .one()
     )
     return {
         "cutoff": bound,
         "leaves": exact,
-        "parents": parents,
-        "roots": exact - parents,
+        "parents": int(parents),
+        "roots": exact + int(snapshots) - int(parents),
     }
 
 

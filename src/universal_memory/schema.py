@@ -276,6 +276,9 @@ memory_node = Table(
     Column("conversation_id", UUID(as_uuid=True), ForeignKey("source_conversation.id")),
     Column("first_sequence", BigInteger),
     Column("start_slot", BigInteger),
+    Column("chat_part_count", BigInteger),
+    Column("chat_end_sequence", BigInteger),
+    Column("chat_revision", BigInteger),
     Column("activity_at", DateTime(timezone=True), nullable=False),
     Column("activity_is_receipt", Boolean, nullable=False),
     Column("text", Text, nullable=False),
@@ -287,7 +290,7 @@ memory_node = Table(
         "AND first_position <= last_position "
         "AND ((level = 0 AND leaf_position IS NOT NULL "
         "AND leaf_position = first_position AND leaf_position = last_position) "
-        "OR (level > 0 AND leaf_position IS NULL))",
+        "OR (leaf_position IS NULL AND (level > 0 OR chat_end_sequence IS NOT NULL)))",
         name="shape",
     ),
     CheckConstraint(
@@ -297,6 +300,18 @@ memory_node = Table(
         "AND first_sequence >= 0 AND (start_slot IS NULL OR "
         "(start_slot >= 0 AND start_slot % (1::bigint << level) = 0)))",
         name="origin",
+    ),
+    CheckConstraint(
+        """(chat_part_count IS NULL
+            AND chat_end_sequence IS NULL AND chat_revision IS NULL) OR
+        (chat_part_count IS NOT NULL AND chat_part_count > 0 AND start_slot IS NULL
+            AND ((level = 0 AND conversation_id IS NOT NULL
+                    AND chat_end_sequence IS NOT NULL
+                    AND chat_end_sequence >= first_sequence
+                    AND chat_revision IS NOT NULL AND chat_revision > 0)
+                OR (level > 0 AND conversation_id IS NULL
+                    AND chat_end_sequence IS NULL AND chat_revision IS NULL)))""",
+        name="chat_domain",
     ),
     CheckConstraint(
         f"length(btrim(text)) > 0 AND octet_length(text) <= {NODE_HARD_BYTES} "
@@ -314,6 +329,9 @@ memory_node_child = Table(
     Column("child_id", BigInteger, ForeignKey("memory_node.id"), primary_key=True),
     Column("parent_id", BigInteger, ForeignKey("memory_node.id"), nullable=False),
     Column("side", Integer, nullable=False),
+    Column(
+        "chat_id", UUID(as_uuid=True), ForeignKey("source_conversation.id"), unique=True
+    ),
     UniqueConstraint("parent_id", "side"),
     CheckConstraint("side IN (0, 1) AND child_id < parent_id", name="order"),
 )
@@ -326,6 +344,9 @@ memory_compaction_work = Table(
         "leaf_position", BigInteger, ForeignKey("memory_leaf.position"), unique=True
     ),
     Column("node_id", BigInteger, ForeignKey("memory_node.id")),
+    Column(
+        "snapshot_position", BigInteger, ForeignKey("memory_leaf.position"), unique=True
+    ),
     Column("start_slot", BigInteger),
     Column("state", Text, nullable=False, server_default=text("'pending'")),
     Column("attempts", Integer, nullable=False, server_default=text("0")),
@@ -341,9 +362,10 @@ memory_compaction_work = Table(
     Column("result_node_id", BigInteger, ForeignKey("memory_node.id")),
     UniqueConstraint("kind", "node_id"),
     CheckConstraint(
-        "(kind = 'leaf' AND leaf_position IS NOT NULL AND node_id IS NULL) OR "
-        "(kind IN ('embedding', 'pair') AND leaf_position IS NULL "
-        "AND node_id IS NOT NULL)",
+        "((kind = 'leaf') = (leaf_position IS NOT NULL)) AND "
+        "((kind = 'snapshot') = (snapshot_position IS NOT NULL)) AND "
+        "((kind IN ('embedding', 'pair')) = (node_id IS NOT NULL)) AND "
+        "kind IN ('leaf', 'snapshot', 'embedding', 'pair')",
         name="target",
     ),
     CheckConstraint(
@@ -438,6 +460,13 @@ for table in (memory_log, memory_summary, source_record):
         )
 Index("ix_memory_leaf_source", memory_leaf.c.source_record_id)
 Index("ix_memory_node_level_id", memory_node.c.level, memory_node.c.id)
+Index(
+    "uq_memory_node_chat_snapshot",
+    memory_node.c.conversation_id,
+    memory_node.c.chat_end_sequence,
+    unique=True,
+    postgresql_where=memory_node.c.chat_end_sequence.is_not(None),
+)
 Index(
     "uq_memory_node_ordinary_block",
     memory_node.c.conversation_id,

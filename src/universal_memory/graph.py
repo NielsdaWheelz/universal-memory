@@ -3,11 +3,21 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import cast
+from typing import Literal, cast
 from uuid import UUID
 
 from llm_tools import prompt_json_text
-from sqlalchemy import BigInteger, and_, exists, func, literal, select
+from sqlalchemy import (
+    BigInteger,
+    and_,
+    exists,
+    func,
+    literal,
+    or_,
+    select,
+    tuple_,
+    union_all,
+)
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncConnection
 from sqlalchemy.sql import ColumnElement, Select
@@ -35,6 +45,12 @@ class OrdinaryBlock(SingleSource):
     start_slot: int
 
 
+@dataclass(frozen=True, slots=True)
+class ChatSnapshot:
+    end_sequence: int
+    revision: int
+
+
 _NODE_FIELDS = (
     memory_node.c.id,
     memory_node.c.level,
@@ -46,6 +62,9 @@ _NODE_FIELDS = (
     memory_node.c.conversation_id,
     memory_node.c.first_sequence,
     memory_node.c.start_slot,
+    memory_node.c.chat_part_count,
+    memory_node.c.chat_end_sequence,
+    memory_node.c.chat_revision,
     memory_node.c.activity_at,
     memory_node.c.activity_is_receipt,
 )
@@ -63,13 +82,23 @@ class GraphNode:
     origin: SingleSource | None
     activity_at: datetime
     activity_is_receipt: bool
+    chat_part_count: int | None
+    snapshot: ChatSnapshot | None
+
+    @property
+    def domain(self) -> Literal["ordinary", "shared", "chat"]:
+        if self.chat_part_count is not None:
+            return "chat"
+        return "ordinary" if isinstance(self.origin, OrdinaryBlock) else "shared"
 
     @property
     def count(self) -> int:
-        return 1 << self.level
+        return 1 << self.level if self.chat_part_count is None else self.chat_part_count
 
     @property
     def handle(self) -> str:
+        if self.snapshot is not None:
+            return f"chat:{self.id}"
         if self.leaf_position is not None:
             return f"leaf:{self.leaf_position}"
         return f"parent:{self.id}"
@@ -97,6 +126,12 @@ def graph_entry(row: RowMapping) -> GraphNode:
         origin,
         cast(datetime, row["activity_at"]),
         cast(bool, row["activity_is_receipt"]),
+        cast(int | None, row["chat_part_count"]),
+        ChatSnapshot(
+            cast(int, row["chat_end_sequence"]), cast(int, row["chat_revision"])
+        )
+        if row["chat_end_sequence"] is not None
+        else None,
     )
 
 
@@ -140,40 +175,99 @@ def free_node(id: ColumnElement[int] | int, revision: int) -> ColumnElement[bool
 
 def pairable() -> ColumnElement[bool]:
     return and_(
-        nonblank_text(memory_node.c.match_text),
-        (memory_node.c.level > 0) | memory_node.c.start_slot.is_(None),
+        nonblank_text(memory_node.c.match_text), memory_node.c.start_slot.is_(None)
     )
+
+
+def chat_bound(
+    chat: ColumnElement[UUID] | UUID, cutoff: int, revision: int
+) -> ColumnElement[bool]:
+    edge = memory_node_child.c
+    parent = memory_node.alias("binding_parent")
+    return exists(
+        select(edge.chat_id)
+        .join(parent, parent.c.id == edge.parent_id)
+        .where(
+            edge.chat_id == chat,
+            parent.c.last_position < cutoff,
+            parent.c.id <= revision,
+        )
+    ).correlate(memory_node)
+
+
+def latest_chat_snapshot(cutoff: int, revision: int) -> ColumnElement[bool]:
+    latest = memory_node.alias("newer_snapshot")
+    node = memory_node.c
+    return ~exists().where(
+        latest.c.conversation_id == node.conversation_id,
+        latest.c.chat_end_sequence > node.chat_end_sequence,
+        latest.c.last_position < cutoff,
+        latest.c.id <= revision,
+    ).correlate(memory_node)
 
 
 def semantic_peers(
-    anchor: GraphNode, cutoff: int, revision: int
+    anchor: GraphNode, cutoff: int, revision: int, *, latest: bool = True
 ) -> ColumnElement[bool]:
     node = memory_node.c
-    sibling_table = memory_node.alias("fixed_sibling")
-    sibling = sibling_table.c
-    edge = memory_node_child.alias("sibling_parent").c
-    width = literal(1, BigInteger).bitwise_lshift(node.level)
-    fixed_ready = (
-        exists()
-        .where(
-            sibling.conversation_id == node.conversation_id,
-            sibling.level == node.level,
-            sibling.start_slot == node.start_slot.bitwise_xor(width),
-            sibling.id <= revision,
-            sibling.last_position < cutoff,
-            ~exists()
-            .where(edge.child_id == sibling.id, edge.parent_id <= revision)
-            .correlate(sibling_table),
-        )
-        .correlate(memory_node)
-    )
-    return and_(
+    scope = (
         node.id < anchor.id,
         node.level == anchor.level,
         node.last_position < cutoff,
         pairable(),
         free_node(node.id, revision),
-        ~fixed_ready,
+    )
+    if anchor.snapshot is not None:
+        assert anchor.origin is not None
+        return and_(
+            *scope,
+            node.chat_end_sequence.is_not(None),
+            node.conversation_id != anchor.origin.conversation_id,
+            ~chat_bound(node.conversation_id, cutoff, revision),
+            latest_chat_snapshot(cutoff, revision) if latest else literal(True),
+        )
+    domain = (
+        node.chat_part_count.is_not(None)
+        if anchor.domain == "chat"
+        else node.chat_part_count.is_(None)
+    )
+    return and_(*scope, domain)
+
+
+async def native_blocks(
+    connection: AsyncConnection, chat: UUID, count: int, cutoff: int, revision: int
+) -> tuple[GraphNode, ...]:
+    slots: list[tuple[int, int]] = []
+    start = 0
+    for level in reversed(range(count.bit_length())):
+        width = 1 << level
+        if count & width:
+            slots.append((start, level))
+            start += width
+    node = memory_node.c
+    rows = await connection.execute(
+        select(*_NODE_FIELDS)
+        .where(
+            node.conversation_id == chat,
+            tuple_(node.start_slot, node.level).in_(slots),
+            node.last_position < cutoff,
+            node.id <= revision,
+        )
+        .order_by(node.start_slot)
+    )
+    return tuple(graph_entry(row) for row in rows.mappings())
+
+
+async def graph_chat_blocks(
+    connection: AsyncConnection, node: GraphNode
+) -> tuple[GraphNode, ...]:
+    assert node.snapshot is not None and node.origin is not None
+    return await native_blocks(
+        connection,
+        node.origin.conversation_id,
+        node.count,
+        node.last_position + 1,
+        node.snapshot.revision,
     )
 
 
@@ -272,7 +366,12 @@ async def graph_children(
 
 
 def _frontier(
-    start: int, cutoff: int, revision: int, exclude_syntheses: bool
+    start: int,
+    cutoff: int,
+    revision: int,
+    exclude_syntheses: bool,
+    *,
+    whole_chat: bool = False,
 ) -> Select[tuple[object, ...]]:
     parent = memory_node.alias("eligible_parent")
     parent_edge = memory_node_child.alias("parent_edge")
@@ -280,6 +379,9 @@ def _frontier(
         memory_node.c.id <= revision,
         memory_node.c.first_position >= start,
         memory_node.c.last_position < cutoff,
+        memory_node.c.chat_part_count.is_not(None)
+        if whole_chat
+        else memory_node.c.chat_part_count.is_(None),
     )
     parent_inside = and_(
         parent.c.id <= revision,
@@ -341,6 +443,38 @@ async def graph_frontier_ids(
         )
         .order_by(memory_node.c.first_position, memory_node.c.id)
     )
+    return tuple(rows.tuples())
+
+
+async def graph_brief_ids(
+    connection: AsyncConnection, *, cutoff: int, revision: int
+) -> tuple[tuple[int, int, int, int, int], ...]:
+    node = memory_node.c
+    columns = (
+        node.id,
+        node.level,
+        node.first_position,
+        node.last_position,
+        func.coalesce(
+            node.chat_part_count, literal(1, BigInteger).bitwise_lshift(node.level)
+        ),
+    )
+    local = (
+        _frontier(0, cutoff, revision, False)
+        .with_only_columns(*columns)
+        .where(
+            or_(
+                node.start_slot.is_(None),
+                ~chat_bound(node.conversation_id, cutoff, revision),
+            )
+        )
+    )
+    upper = (
+        _frontier(0, cutoff, revision, False, whole_chat=True)
+        .with_only_columns(*columns)
+        .where(node.level > 0)
+    )
+    rows = await connection.execute(union_all(local, upper))
     return tuple(rows.tuples())
 
 
