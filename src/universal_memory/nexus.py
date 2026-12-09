@@ -14,6 +14,13 @@ from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from . import archive, retrieval
+from .nexus_registration import (
+    REGISTRATION_ROW,
+    registration_from_row,
+)
+from .nexus_registration import (
+    NexusRegistration as NexusRegistration,
+)
 from .policy import BODY_BYTES, MemoryError, canonical_json, encoded_size
 from .schema import memory_leaf, source_conversation, source_record
 from .types import (
@@ -99,21 +106,6 @@ class NexusActivate(Closed):
     capture_after_message_seq: NexusProgress
 
 
-class NexusRegistration(Closed):
-    capture_id: NexusUUID
-    owner_user_id: NexusUUID
-    capture_after_message_seq: NexusProgress
-    activated_at: NexusTime
-    through_export_seq: NexusProgress
-    through_export_sha256: NexusDigest | None
-
-    @model_validator(mode="after")
-    def progress_pair(self) -> Self:
-        if (self.through_export_seq == "0") != (self.through_export_sha256 is None):
-            raise ValueError("incomplete nexus progress")
-        return self
-
-
 class NexusState(Closed):
     contract_revision: NexusRevision
     registration: NexusRegistration | None
@@ -133,30 +125,13 @@ class NexusReceipt(Closed):
     payload_sha256: NexusDigest
 
 
-def _registration(row: RowMapping) -> NexusRegistration:
-    checkpoint = row["checkpoint_event_id"]
-    return NexusRegistration(
-        capture_id=row["capture_id"],
-        owner_user_id=UUID(row["native_id"]),
-        capture_after_message_seq=row["capture_after_event_id"].removeprefix(
-            "message-seq:"
-        ),
-        activated_at=row["captured_from"].astimezone(UTC).isoformat(),
-        through_export_seq=checkpoint.removeprefix("export:") if checkpoint else "0",
-        through_export_sha256=row["checkpoint_native_digest"],
-    )
-
-
 async def nexus_capture_state(
     connection: AsyncConnection, owner_user_id: UUID
 ) -> NexusState:
     row = (
         (
-            await connection.execute(
-                select(source_conversation).where(
-                    source_conversation.c.provider == "nexus",
-                    source_conversation.c.native_id == str(owner_user_id),
-                )
+            await connection.exec_driver_sql(
+                REGISTRATION_ROW, {"owner": str(owner_user_id)}
             )
         )
         .mappings()
@@ -164,7 +139,7 @@ async def nexus_capture_state(
     )
     return NexusState(
         contract_revision=NEXUS_CONTRACT_REVISION,
-        registration=_registration(row) if row is not None else None,
+        registration=registration_from_row(row) if row is not None else None,
     )
 
 
@@ -199,7 +174,7 @@ async def register_nexus_source(
         .mappings()
         .one()
     )
-    return _registration(row)
+    return registration_from_row(row)
 
 
 def _event_ids(payload: NexusTurnExport) -> tuple[str, ...]:
@@ -333,7 +308,7 @@ async def append_nexus_export(
     )
     if row is None:
         raise MemoryError("forbidden")
-    registration = _registration(row)
+    registration = registration_from_row(row)
     if registration.capture_id != payload.capture_id or int(
         payload.question.message_seq
     ) < int(registration.capture_after_message_seq):
