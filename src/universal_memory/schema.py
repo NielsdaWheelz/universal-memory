@@ -459,6 +459,13 @@ for table in (memory_log, memory_summary, source_record):
             postgresql_using="gin",
             _table=table,
         )
+Index(
+    "ix_source_record_embedding_inventory",
+    source_record.c.id,
+    source_record.c.received_at,
+    source_record.c.embedding.is_not(None),
+    postgresql_where=embedding_text("source_record"),
+)
 Index("ix_memory_leaf_source", memory_leaf.c.source_record_id)
 Index("ix_memory_node_level_id", memory_node.c.level, memory_node.c.id)
 Index(
