@@ -43,16 +43,19 @@ def archive_status(connection: Connection[tuple[object, ...]]) -> dict[str, Json
     ).fetchone()
     counts = connection.execute(
         """
-        WITH visible_embeddings AS (
+        WITH scope AS (
+            SELECT leaf_count, dream_through, last_nightly_attempt_at
+            FROM memory_state WHERE id = 1
+        ), visible_embeddings AS (
             SELECT r.received_at AS received, r.embedding IS NOT NULL AS embedded
             FROM source_record r JOIN memory_leaf l ON l.source_record_id = r.id
-            CROSS JOIN memory_state s
+            CROSS JOIN scope s
             WHERE l.position < s.leaf_count AND r.kind = 'text'
                 AND r.role = ANY(%(roles)s)
                 AND btrim(r.text, %(space)s) <> ''
             UNION ALL
             SELECT n.created_at, n.embedding IS NOT NULL FROM memory_log n
-            CROSS JOIN memory_state s
+            CROSS JOIN scope s
             WHERE btrim(n.text, %(space)s) <> ''
                 AND ((n.agent_submission IS NULL AND n.synthesis IS NULL) OR EXISTS (
                     SELECT FROM memory_leaf l
@@ -72,7 +75,7 @@ def archive_status(connection: Connection[tuple[object, ...]]) -> dict[str, Json
                 WHERE l.position >= s.dream_through AND n.synthesis IS NULL),
             (SELECT count(*) FROM source_record WHERE kind = 'gap'),
             eligible, embedded, oldest
-        FROM memory_state s CROSS JOIN embeddings
+        FROM scope s CROSS JOIN embeddings
         """,
         {"roles": list(EMBEDDABLE_SPEAKERS), "space": RETAINED_TEXT_WHITESPACE},
     ).fetchone()

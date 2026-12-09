@@ -1,7 +1,7 @@
 # universal memory
 
 a small postgres-specific python library for retained conversation evidence,
-optional authored notes, chronological compression and bounded retrieval. it owns
+optional authored notes, binary compression and bounded retrieval. it owns
 the archive and tree; the application owns admission, write transactions,
 inference, embedding requests, scheduling and transports.
 
@@ -114,9 +114,11 @@ metadata follows them. appending nodes preserves the earlier node prefix.
   prior syntheses from seeds and samples older original identities.
   `complete_dream` appends attributed notes and advances the physical cursor
   atomically. `claim_nightly` records one admitted attempt.
-- `status`, `retry_capture`, `retry_compression` and `rebuild` support stopped
-  maintenance. full rebuild clears derived vectors/tree, preserving originals,
-  positions and dream progress.
+- `operator.archive_status`, `operator.resolve_capture`, `operator.retry_capture`
+  and `operator.retry_compression` use a caller-owned psycopg transaction. the
+  host authenticates the operator and keeps the same writer fence as capture and
+  compaction. `rebuild` clears the derived graph and vectors, preserving
+  originals, positions and dream progress.
 
 `schema.MEMORY_TABLES` exports the six added tables. `schema.memory_log` and
 `schema.memory_summary` bind the two preserved stores; the host owns their existing

@@ -72,7 +72,7 @@ def compaction_inventory_sql(
             SELECT coalesce(requested.cutoff, leaf_count) AS cutoff,
                 least(view_through, coalesce(requested.cutoff, leaf_count)) AS ready,
                 leaf_scheduled_through, requested.cutoff IS NULL AS live
-            FROM memory_state CROSS JOIN requested
+            FROM memory_state CROSS JOIN requested WHERE memory_state.id = 1
         ),
         jobs AS (
             SELECT w.id, w.kind, w.node_id, w.state, w.attempts, w.error, w.due,
