@@ -27,14 +27,12 @@ if TYPE_CHECKING:
     from pydantic import JsonValue
 
 
-def _string_dates(
-    rows: list[dict[str, object]], *fields: str
-) -> list[dict[str, JsonValue]]:
+def _string_dates(rows: list[dict[str, object]], *fields: str) -> list[JsonValue]:
     for row in rows:
         for field in fields:
             if (value := row[field]) is not None:
                 row[field] = str(value)
-    return cast("list[dict[str, JsonValue]]", rows)
+    return cast("list[JsonValue]", rows)
 
 
 def archive_status(connection: Connection[tuple[object, ...]]) -> dict[str, JsonValue]:
