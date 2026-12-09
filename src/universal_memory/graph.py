@@ -178,6 +178,10 @@ def pairable() -> ColumnElement[bool]:
     )
 
 
+def chat_member(chat: ColumnElement[UUID] | UUID) -> ColumnElement[bool]:
+    return exists().where(memory_node_child.c.chat_id == chat).correlate(memory_node)
+
+
 def chat_bound(
     chat: ColumnElement[UUID] | UUID, cutoff: int, revision: int
 ) -> ColumnElement[bool]:
@@ -222,7 +226,7 @@ def semantic_peers(
             *scope,
             node.chat_end_sequence.is_not(None),
             node.conversation_id != anchor.origin.conversation_id,
-            ~chat_bound(node.conversation_id, cutoff, revision),
+            ~chat_member(node.conversation_id),
             latest_chat_snapshot(cutoff, revision) if latest else literal(True),
         )
     domain = (

@@ -30,7 +30,7 @@ from .graph import (
     ChatSnapshot,
     OrdinaryBlock,
     SingleSource,
-    chat_bound,
+    chat_member,
     compaction_context,
     fixed_sibling,
     graph_entry,
@@ -1064,9 +1064,7 @@ async def _stage_work(
                         exists().where(
                             memory_node.c.id == anchor.id,
                             or_(
-                                chat_bound(
-                                    anchor.origin.conversation_id, cutoff, revision
-                                ),
+                                chat_member(anchor.origin.conversation_id),
                                 ~latest_chat_snapshot(cutoff, revision)
                                 if packet is None
                                 else literal(False),
@@ -1497,11 +1495,7 @@ async def complete_compaction(
                     assert anchor.origin is not None
                     valid = not bool(
                         await connection.scalar(
-                            select(
-                                chat_bound(
-                                    anchor.origin.conversation_id, live_bound, revision
-                                )
-                            )
+                            select(chat_member(anchor.origin.conversation_id))
                         )
                     )
             if not valid:
