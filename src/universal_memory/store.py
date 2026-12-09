@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import blake2s
@@ -617,23 +617,23 @@ class MemoryStore:
 
         stop = offset
         batch: dict[int, graph.GraphNode] = {}
-        async with self._read() as db:
-            current = await self._cutoff(db, cutoff)
-            if b.admitted_through > current or (
-                cursor
-                and b.revision
-                and not await db.scalar(
-                    select(memory_node.c.id).where(memory_node.c.id == b.revision)
-                )
-            ):
-                raise MemoryError("stale_view")
-            if full and snapshot.full_ids is None:
-                originals = await graph.graph_frontier_ids(
-                    db, cutoff=b.through, revision=b.revision
-                )
-                if sum(1 << level for _, level, _, _ in originals) != b.through:
-                    raise MemoryError("unavailable")
-                snapshot.full_ids = tuple(row[0] for row in originals)
+        async with self._read() if cursor is not None else nullcontext() as db:
+            if db is not None:
+                current = await self._cutoff(db, cutoff)
+                if b.admitted_through > current or (
+                    b.revision
+                    and not await db.scalar(
+                        select(memory_node.c.id).where(memory_node.c.id == b.revision)
+                    )
+                ):
+                    raise MemoryError("stale_view")
+                if full and snapshot.full_ids is None:
+                    originals = await graph.graph_frontier_ids(
+                        db, cutoff=b.through, revision=b.revision
+                    )
+                    if sum(1 << level for _, level, _, _ in originals) != b.through:
+                        raise MemoryError("unavailable")
+                    snapshot.full_ids = tuple(row[0] for row in originals)
             full_ids = snapshot.full_ids or ()
             length = (
                 len(full_ids) + b.admitted_through - b.through
@@ -646,6 +646,7 @@ class MemoryStore:
                 if full and stop < len(full_ids):
                     graph_id = full_ids[stop]
                     if graph_id not in batch:
+                        assert db is not None
                         batch = await graph.graph_nodes(
                             db,
                             full_ids[stop : stop + 64],
