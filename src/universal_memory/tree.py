@@ -1195,6 +1195,7 @@ async def next_compaction(
         raise MemoryError("invalid_input")
     state = await lock_state(connection)
     bound = _bound(cast(int, state["leaf_count"]), cutoff)
+    ready = min(bound, cast(int, state["view_through"]))
     now = datetime.now(UTC)
     work = memory_compaction_work
     query = (
@@ -1213,10 +1214,9 @@ async def next_compaction(
     local_work = query.where(memory_node.c.chat_part_count.is_(None))
     rows = (await connection.execute(local_work)).mappings().all()
     if not rows:
-        if await _discover_leaves(
-            connection, state, bound
-        ) or await _discover_chat_snapshots(
-            connection, min(bound, cast(int, state["view_through"]))
+        if await _discover_leaves(connection, state, bound) or (
+            (cutoff is None or ready == bound)
+            and await _discover_chat_snapshots(connection, ready)
         ):
             rows = (await connection.execute(local_work)).mappings().all()
         else:
@@ -1233,7 +1233,7 @@ async def next_compaction(
             cutoff=bound,
             publish_cutoff=cutoff,
             revision=revision,
-            ready=min(bound, cast(int, state["view_through"])),
+            ready=ready,
             select_role_revision=select_role_revision,
             role_revision=role_revision,
             view_size=view_size,
@@ -1905,9 +1905,13 @@ async def compaction_due(
             .where(work.c.state == "pending", scope)
         ),
     )
-    if due is None and await connection.scalar(
-        sql(f"SELECT EXISTS ({_UNPLANNED_CHAT_SNAPSHOTS})"),
-        {"cutoff": min(bound, cast(int, state["view_through"]))},
+    ready = min(bound, cast(int, state["view_through"]))
+    if (
+        due is None
+        and (cutoff is None or ready == bound)
+        and await connection.scalar(
+            sql(f"SELECT EXISTS ({_UNPLANNED_CHAT_SNAPSHOTS})"), {"cutoff": ready}
+        )
     ):
         return datetime.now(UTC)
     return due
@@ -1964,7 +1968,7 @@ async def compaction_status(
         .mappings()
         .all()
     )
-    due = await compaction_due(connection, bound)
+    due = await compaction_due(connection, cutoff)
     return {
         "through": min(bound, cast(int, state["view_through"])),
         "admitted_through": bound,
@@ -2051,6 +2055,17 @@ async def verify_pairing(connection: AsyncConnection, cutoff: int) -> dict[str, 
                     OR prefix.last <> n.last_position
                     OR prefix.end_sequence <> n.chat_end_sequence
                     OR n.chat_revision >= n.id
+                    OR n.chat_part_count <> (
+                        -- Set bits select the maximal aligned blocks of the prefix.
+                        SELECT coalesce(sum(1::bigint << b.level), 0)
+                        FROM memory_node b
+                        WHERE b.conversation_id = n.conversation_id
+                            AND b.id <= n.chat_revision
+                            AND b.last_position <= n.last_position
+                            AND (n.chat_part_count & (1::bigint << b.level)) <> 0
+                            AND b.start_slot =
+                                (((n.chat_part_count >> b.level) - 1) << b.level)
+                    )
                     OR NOT EXISTS (
                         SELECT FROM memory_leaf l
                         JOIN source_record r ON r.id = l.source_record_id
