@@ -68,13 +68,6 @@ from .graph import (
 from .graph import (
     graph_revision as graph_revision,
 )
-from .operator import (
-    CompactionInventoryRow,
-    CompactionStatus,
-    compaction_inventory,
-    compaction_inventory_sql,
-    unplanned_chat_snapshots,
-)
 from .policy import (
     COMPACTION_BATCH_SIZE,
     COMPACTION_CALLS,
@@ -114,6 +107,13 @@ from .types import (
     PairSearchInput,
     PairSearchResult,
     RecordReference,
+)
+from .work_inventory import (
+    CompactionInventoryRow,
+    CompactionStatus,
+    compaction_inventory,
+    compaction_inventory_sql,
+    unplanned_chat_snapshots,
 )
 
 WORK_LEASE_SECONDS = 360
