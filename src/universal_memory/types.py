@@ -201,9 +201,7 @@ class ChatRef(Closed):
     kind: Literal["chat"] = "chat"
     id: int = Field(gt=0, le=2**53 - 1)
     offset: int = Field(default=0, ge=0, le=62)
-    proof: str | None = Field(
-        default=None, pattern=r"^[0-9a-f]{24}$", exclude_if=lambda value: value is None
-    )
+    proof: str | None = Field(default=None, pattern=r"^[0-9a-f]{24}$")
 
     @model_validator(mode="after")
     def continuation(self) -> Self:
@@ -723,9 +721,7 @@ class Node(Closed):
     first: int = Field(ge=0)
     last: int = Field(ge=0)
     part_count: int = Field(gt=0)
-    activity: NodeActivity | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
+    activity: NodeActivity | None = None
     text: str
 
     @classmethod
