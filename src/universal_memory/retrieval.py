@@ -54,7 +54,6 @@ from .schema import (
     memory_log,
     memory_node,
     memory_retired_source_record,
-    memory_summary,
     nonblank_text,
     source_conversation,
     source_record,
@@ -545,34 +544,10 @@ def embedding_rows(cutoff: int | ScalarSelect[int]) -> Subquery:
     ).subquery()
 
 
-async def record(
-    connection: AsyncConnection, identity: RecordReference, cutoff: int
-) -> Record | None:
-    if identity.store == "source_record":
-        row = (
-            (
-                await connection.execute(
-                    select(
-                        source_record,
-                        source_conversation.c.provider,
-                        source_conversation.c.machine,
-                        source_conversation.c.account,
-                        source_conversation.c.native_id,
-                    )
-                    .join(source_conversation)
-                    .where(
-                        source_record.c.id == identity.id,
-                        visible(identity.store, cutoff),
-                    )
-                )
-            )
-            .mappings()
-            .one_or_none()
-        )
-        if row is None:
-            return None
+def _record_from_row(store: Store, row: RowMapping) -> Record:
+    if store == "source_record":
         return build_record(
-            store=identity.store,
+            store=store,
             id=row["id"],
             kind=row["kind"],
             role=row["role"],
@@ -594,35 +569,21 @@ async def record(
             part_count=row["part_count"],
             attributes=row["attributes"],
         )
-    table = memory_log if identity.store == "memory_log" else memory_summary
-    row = (
-        (
-            await connection.execute(
-                select(table).where(
-                    table.c.id == identity.id, visible(identity.store, cutoff)
-                )
-            )
-        )
-        .mappings()
-        .one_or_none()
-    )
-    if row is None:
-        return None
     submission = (
         _NOTE_PRODUCER.validate_json(canonical_json(row["agent_submission"]))
-        if identity.store == "memory_log" and row["agent_submission"]
+        if store == "memory_log" and row["agent_submission"]
         else None
     )
     synthesis = (
         Synthesis.model_validate_json(canonical_json(row["synthesis"]))
-        if identity.store == "memory_log" and row["synthesis"]
+        if store == "memory_log" and row["synthesis"]
         else None
     )
     native = submission if isinstance(submission, Submission) else None
     return build_record(
-        store=identity.store,
+        store=store,
         id=row["id"],
-        kind="note" if identity.store == "memory_log" else "summary",
+        kind="note" if store == "memory_log" else "summary",
         role="agent" if submission or synthesis else "unknown",
         text=row["text"],
         provenance=Provenance(
@@ -638,9 +599,44 @@ async def record(
             legacy=submission is None and synthesis is None,
         ),
         source_memory_ids=tuple(row["source_memory_ids"])
-        if identity.store == "memory_summary"
+        if store == "memory_summary"
         else (),
     )
+
+
+async def records(
+    connection: AsyncConnection, identities: Sequence[RecordReference], cutoff: int
+) -> dict[RecordReference, Record]:
+    ids_by_store: dict[Store, list[UUID]] = {}
+    for identity in identities:
+        ids_by_store.setdefault(identity.store, []).append(identity.id)
+    found: dict[RecordReference, Record] = {}
+    for store, ids in ids_by_store.items():
+        table = RECORD_TABLES[store]
+        query = select(
+            *(column for column in table.c if column is not table.c.embedding)
+        )
+        if store == "source_record":
+            query = query.add_columns(
+                source_conversation.c.provider,
+                source_conversation.c.machine,
+                source_conversation.c.account,
+                source_conversation.c.native_id,
+            ).join(source_conversation)
+        rows = await connection.execute(
+            query.where(table.c.id.in_(ids), visible(store, cutoff))
+        )
+        for row in rows.mappings():
+            found[RecordReference(store=store, id=row["id"])] = _record_from_row(
+                store, row
+            )
+    return found
+
+
+async def record(
+    connection: AsyncConnection, identity: RecordReference, cutoff: int
+) -> Record | None:
+    return (await records(connection, (identity,), cutoff)).get(identity)
 
 
 _WINDOW_SCAN_LIMIT = 128
@@ -1089,36 +1085,36 @@ async def search(
         RecordReference(store=cast(Store, store), id=cast(UUID, identifier))
         for store, identifier in ordered[: value.limit]
     ]
-    records: list[Preview] = []
+    originals = await records(connection, selected, cutoff)
+    if len(originals) != len(selected):
+        raise MemoryError("unavailable")
+    matches: list[Preview] = []
     omitted_bytes = 0
     for identity in selected:
-        original = await record(connection, identity, cutoff)
-        if original is None:
-            raise MemoryError("unavailable")
-        clipped = preview(original)
+        clipped = preview(originals[identity])
         page = SearchResult(
             notice=NOTICE,
-            records=(*records, clipped),
+            records=(*matches, clipped),
             lexical_candidates=lexical_count,
             semantic_candidates=semantic_count,
             candidates=len(ordered),
-            returned=len(records) + 1,
+            returned=len(matches) + 1,
             omitted_limit=max(0, len(ordered) - value.limit),
             # Account for the count even if all remaining hits fail to fit.
-            omitted_bytes=len(selected) - len(records) - 1,
+            omitted_bytes=len(selected) - len(matches) - 1,
             missing_embeddings=missing,
         )
         if not _fits(page, size):
             omitted_bytes += 1
             continue
-        records.append(clipped)
+        matches.append(clipped)
     return SearchResult(
         notice=NOTICE,
-        records=tuple(records),
+        records=tuple(matches),
         lexical_candidates=lexical_count,
         semantic_candidates=semantic_count,
         candidates=len(ordered),
-        returned=len(records),
+        returned=len(matches),
         omitted_limit=max(0, len(ordered) - value.limit),
         omitted_bytes=omitted_bytes,
         missing_embeddings=missing,
