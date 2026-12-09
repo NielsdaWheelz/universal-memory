@@ -598,10 +598,13 @@ async def _thread_context(
         return "", None
     record = source_record.c
     leaf = memory_leaf.c
+    source_anchor = source_record.alias("source_anchor").c
     first_record = (
-        select(leaf.source_record_id)
-        .where(leaf.position == anchor.first_position)
-        .correlate(None)
+        select(source_anchor.id)
+        .where(
+            source_anchor.conversation_id == origin.conversation_id,
+            source_anchor.sequence == origin.first_sequence,
+        )
         .scalar_subquery()
     )
     previous = (
