@@ -38,6 +38,7 @@ from .policy import (
     DREAM_REFERENCES,
     EVENT_BYTES,
     OPEN_IDENTITIES,
+    PAIRING_PROJECTION,
     POSITION_NOTICE,
     RECENT_EXCHANGES,
     SEARCH_QUERY_BYTES,
@@ -181,9 +182,16 @@ class LeafRef(Closed):
     position: int = Field(ge=0)
 
 
-class ParentRef(Closed):
+class _ArchivedParentRef(Closed):
     kind: Literal["parent"] = "parent"
     id: int = Field(gt=0)
+    projection: Literal[4] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+class ParentRef(_ArchivedParentRef):
+    projection: Literal[4]
 
 
 class ChatRef(Closed):
@@ -205,6 +213,14 @@ type NodeRef = Annotated[LeafRef | ParentRef | ChatRef, Field(discriminator="kin
 type Reference = Annotated[
     RecordReference | RangeReference | LeafRef | ParentRef | ChatRef,
     Field(discriminator="kind"),
+]
+# Preserve the address recorded in original evidence across graph replacements.
+type _ArchivedReference = Annotated[
+    RecordReference | RangeReference | LeafRef | _ArchivedParentRef | ChatRef,
+    Field(discriminator="kind"),
+]
+type _ArchivedNodeRef = Annotated[
+    LeafRef | _ArchivedParentRef | ChatRef, Field(discriminator="kind")
 ]
 
 
@@ -321,7 +337,7 @@ class ContextAttributes(TextAttributes):
 
 class MemoryAttributes(Closed):
     tool_name: str
-    references: tuple[Reference, ...] = Field(max_length=100)
+    references: tuple[_ArchivedReference, ...] = Field(max_length=100)
     omitted_reference_count: int = Field(ge=0)
     submission_id: UUID | None = None
     inherited_origin: Origin | None = None
@@ -534,7 +550,7 @@ class Occurrence(Closed):
 def memory_reference_attributes(tool_name: str, value: object) -> dict[str, JsonValue]:
     """Extract identities only; malformed save inputs never acquire a text body."""
     bounded_text(tool_name, 256)
-    found: dict[Reference, None] = {}
+    found: dict[_ArchivedReference, None] = {}
     pending: list[tuple[object, ArchiveGeneration]] = [(value, 1)]
     submission: UUID | None = None
     while pending:
@@ -583,7 +599,7 @@ def memory_reference_attributes(tool_name: str, value: object) -> dict[str, Json
             handle = fields.get("node")
             if isinstance(handle, dict):
                 try:
-                    found[TypeAdapter(NodeRef).validate_python(handle)] = None
+                    found[TypeAdapter(_ArchivedNodeRef).validate_python(handle)] = None
                 except ValueError:
                     pass
             if (
@@ -717,7 +733,7 @@ class Node(Closed):
         elif row.snapshot is not None:
             handle = ChatRef(id=row.id)
         else:
-            handle = ParentRef(id=row.id)
+            handle = ParentRef(id=row.id, projection=PAIRING_PROJECTION)
         return cls(
             node=handle,
             level=row.level,
@@ -1025,7 +1041,9 @@ class Synthesis(Closed):
     generation: ArchiveGeneration = Field(default=1, exclude_if=lambda n: n == 1)
     seed_start: int = Field(ge=0)
     seed_end: int = Field(ge=0)
-    references: tuple[Reference, ...] = Field(min_length=1, max_length=DREAM_REFERENCES)
+    references: tuple[_ArchivedReference, ...] = Field(
+        min_length=1, max_length=DREAM_REFERENCES
+    )
 
 
 class Provenance(Closed):
@@ -1074,6 +1092,7 @@ class RecordBase(Closed):
         # encoding. A public record implements the closed tool result schema.
         wire = serialize(self)
         attributes = wire["attributes"]
+        references: list[dict[str, JsonValue]] = []
         match wire["kind"]:
             case "text":
                 attributes.setdefault("delivery", None)
@@ -1083,17 +1102,18 @@ class RecordBase(Closed):
                 attributes.setdefault("source_output", None)
                 attributes.setdefault("exit_code", None)
             case "memory_reference":
-                for ref in attributes["references"]:
-                    if ref["kind"] == "range":
-                        ref.setdefault("generation", 1)
+                references.extend(attributes["references"])
             case _:
                 pass
         synthesis = wire["provenance"]["synthesis"]
         if synthesis is not None:
             synthesis.setdefault("generation", 1)
-            for ref in synthesis["references"]:
-                if ref["kind"] == "range":
-                    ref.setdefault("generation", 1)
+            references.extend(synthesis["references"])
+        for ref in references:
+            if ref["kind"] == "range":
+                ref.setdefault("generation", 1)
+            elif ref["kind"] == "parent":
+                ref.setdefault("projection", None)
         return wire
 
     @property
