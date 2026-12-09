@@ -182,15 +182,18 @@ class LeafRef(Closed):
     position: int = Field(ge=0)
 
 
-class _ArchivedParentRef(Closed):
+class _ParentAddress(Closed):
     kind: Literal["parent"] = "parent"
     id: int = Field(gt=0)
+
+
+class _ArchivedParentRef(_ParentAddress):
     projection: Literal[4] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 
 
-class ParentRef(_ArchivedParentRef):
+class ParentRef(_ParentAddress):
     projection: Literal[4]
 
 
