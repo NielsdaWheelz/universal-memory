@@ -6,7 +6,6 @@ from datetime import datetime
 from typing import Literal, cast
 from uuid import UUID
 
-from llm_tools import prompt_json_text
 from sqlalchemy import (
     BigInteger,
     and_,
@@ -481,6 +480,8 @@ async def graph_brief_ids(
 async def compaction_context(
     connection: AsyncConnection, cutoff: int, view_size: ViewSize
 ) -> str:
+    from llm_tools import prompt_json_text
+
     if cutoff == 0:
         return ""
     # At most this many nonempty rows can contribute, even when all nodes are leaves.

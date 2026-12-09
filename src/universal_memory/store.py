@@ -11,7 +11,6 @@ from typing import Literal, cast
 from uuid import UUID, uuid4
 from xml.sax.saxutils import escape
 
-from llm_tools import prompt_json_text
 from pydantic import JsonValue
 from sqlalchemy import Numeric, and_, func, literal, or_, select, text, tuple_, update
 from sqlalchemy.exc import SQLAlchemyError
@@ -92,6 +91,8 @@ class EmbeddingCandidate:
 
 
 def render_ready_view(view: ReadyView) -> str:
+    from llm_tools import prompt_json_text
+
     browse = prompt_json_text({"cursor": view.browse_cursor})
     return (
         "historical evidence\n"
@@ -113,6 +114,8 @@ def render_ready_view(view: ReadyView) -> str:
 
 
 def _render_exchange(exchange: Exchange) -> str:
+    from llm_tools import prompt_json_text
+
     lines = [
         "exchange",
         f"wholly omitted owner text events={exchange.omitted_owner_events}",

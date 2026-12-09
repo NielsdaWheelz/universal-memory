@@ -6,7 +6,6 @@ from datetime import UTC, datetime
 from typing import cast
 from uuid import uuid4
 
-from llm_tools import prompt_json_text
 from pydantic import JsonValue
 from sqlalchemy import func, insert, literal, select, union_all, update
 from sqlalchemy.ext.asyncio import AsyncConnection
@@ -47,6 +46,8 @@ from .types import (
 
 
 def render_lines(nodes: Sequence[Node]) -> str:
+    from llm_tools import prompt_json_text
+
     lines: list[str] = []
     for line in nodes:
         body = line.text
@@ -78,6 +79,8 @@ def render_dream_view(
 async def dream_input(
     connection: AsyncConnection, cutoff: int, view_size: ViewSize
 ) -> DreamInput:
+    from llm_tools import prompt_json_text
+
     state = (await connection.execute(select(memory_state))).mappings().one()
     start = cast(int, state["dream_through"])
     if type(cutoff) is not int or not start <= cutoff <= state["leaf_count"]:
