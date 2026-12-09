@@ -27,13 +27,14 @@ if TYPE_CHECKING:
     from pydantic import JsonValue
 
 
-def _json_row(row: dict[str, object]) -> dict[str, JsonValue]:
-    return {
-        name: str(value)
-        if isinstance(value, UUID | datetime)
-        else cast("JsonValue", value)
-        for name, value in row.items()
-    }
+def _string_dates(
+    rows: list[dict[str, object]], *fields: str
+) -> list[dict[str, JsonValue]]:
+    for row in rows:
+        for field in fields:
+            if (value := row[field]) is not None:
+                row[field] = str(value)
+    return cast("list[dict[str, JsonValue]]", rows)
 
 
 def archive_status(connection: Connection[tuple[object, ...]]) -> dict[str, JsonValue]:
@@ -85,9 +86,13 @@ def archive_status(connection: Connection[tuple[object, ...]]) -> dict[str, Json
         tuple[int, datetime | None, int, int, int, int, datetime | None], counts
     )
     with connection.cursor(row_factory=dict_row) as cursor:
-        lanes = cursor.execute("SELECT * FROM memory_lane").fetchall()
+        lanes = cursor.execute("""
+            SELECT machine, account, provider, activated_at, last_inventory_at
+            FROM memory_lane
+            """).fetchall()
         conversations = cursor.execute("""
-            SELECT id, provider, native_id, machine, account, capture_id,
+            SELECT id::text AS id, provider, native_id, machine, account,
+                capture_id::text AS capture_id,
                 capture_after_event_id,
                 baseline_error, checkpoint_event_id, checkpoint_native_digest,
                 checkpoint_capture_digest, last_read_at, capture_error, worker_excluded
@@ -114,8 +119,8 @@ def archive_status(connection: Connection[tuple[object, ...]]) -> dict[str, Json
             for row in conversations
         ),
         "excluded_workers": sum(bool(row["worker_excluded"]) for row in conversations),
-        "lanes": [_json_row(row) for row in lanes],
-        "conversations": [_json_row(row) for row in conversations],
+        "lanes": _string_dates(lanes, "activated_at", "last_inventory_at"),
+        "conversations": _string_dates(conversations, "last_read_at"),
     }
 
 
