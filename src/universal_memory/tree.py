@@ -9,9 +9,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import (
     BigInteger,
-    Text,
     and_,
-    case,
     delete,
     exists,
     func,
@@ -20,7 +18,6 @@ from sqlalchemy import (
     select,
     update,
 )
-from sqlalchemy import cast as sql_cast
 from sqlalchemy import (
     text as sql,
 )
@@ -137,6 +134,21 @@ class ChoiceTask(_WorkInput):
 
 
 type WorkTask = ChoiceTask | CompressionTask
+
+
+class _SearchReceipt(TypedDict):
+    query_sha256: str
+    ids: list[str]
+    retryable_missing: int
+    parked: int
+    model: str
+
+
+def _issued_ids(preferred: str | None, reads: Sequence[_SearchReceipt]) -> set[str]:
+    ids = {id for read in reads for id in read["ids"]}
+    if preferred is not None:
+        ids.add(preferred)
+    return ids
 
 
 @dataclass(frozen=True, slots=True)
@@ -679,13 +691,11 @@ async def search_pair(
     anchor = await graph_node(connection, anchor_id, cutoff=cutoff, revision=revision)
     if anchor is None or not await _unconsumed(connection, (anchor_id,)):
         raise MemoryError("stale_checkpoint")
-    reads = cast(list[dict[str, object]], packet["reads"])
+    reads = cast(list[_SearchReceipt], packet["reads"])
     if len(reads) >= PAIR_SEARCH_CALLS:
         raise MemoryError("invalid_input")
     preferred = cast(dict[str, str] | None, packet["preferred"])
-    issued = [int(id) for read in reads for id in cast(list[str], read["ids"])]
-    if preferred is not None:
-        issued.append(int(preferred["id"]))
+    issued = _issued_ids(preferred["id"] if preferred else None, reads)
     result = await search_pair_nodes(
         connection,
         value,
@@ -693,7 +703,7 @@ async def search_pair(
         semantic_peers(anchor, cutoff, revision),
         model,
         result_size,
-        exclude_ids=issued,
+        exclude_ids=tuple(int(id) for id in sorted(issued)),
     )
     reads.append(
         {
@@ -713,7 +723,7 @@ async def _merge_input(
     children: tuple[GraphNode, ...],
     *,
     cutoff: int,
-    publish_cutoff: object,
+    publish_cutoff: str | None,
     ready: int,
     role_revision: str,
     view_size: ViewSize,
@@ -767,20 +777,13 @@ async def complete_pair_choice(
             if decision["partner"] != partner:
                 raise MemoryError("invalid_input")
             return "abstained" if partner is None else "selected"
-    if (
-        row["kind"] != "pair"
-        or row["state"] != "pending"
-        or row["claim"] != task.claim
-        or packet is None
-        or packet.get("phase") != "select"
-        or _selection_digest(packet) != task.input_digest
-    ):
+    packet = _claimed_packet(row, task.claim, task.input_digest)
+    if packet is None or packet["phase"] != "select":
         return "stale"
-    reads = cast(list[dict[str, object]], packet["reads"])
+    reads = cast(list[_SearchReceipt], packet["reads"])
     preferred = cast(dict[str, str] | None, packet["preferred"])
     preferred_id = preferred["id"] if preferred else None
-    issued = {id for read in reads for id in cast(list[str], read["ids"])}
-    if partner is not None and partner != preferred_id and partner not in issued:
+    if partner is not None and partner not in _issued_ids(preferred_id, reads):
         raise MemoryError("invalid_input")
     if partner is None:
         if not reads and not packet["may_abstain_without_search"]:
@@ -839,7 +842,7 @@ async def complete_pair_choice(
         connection,
         children,
         cutoff=cutoff,
-        publish_cutoff=packet["publish_cutoff"],
+        publish_cutoff=cast(str | None, packet["publish_cutoff"]),
         ready=ready,
         role_revision=merge_role_revision,
         view_size=view_size,
@@ -1136,7 +1139,11 @@ async def complete_compaction(
 ) -> tuple[GraphNode, ...]:
     expected = {task.work_id for task in batch.tasks}
     tasks = (*batch.copies, *batch.tasks)
-    if set(results) != expected or len({task.work_id for task in tasks}) != len(tasks):
+    if (
+        set(results) != expected
+        or len({task.work_id for task in tasks}) != len(tasks)
+        or any(task.kind == "select" for task in tasks)
+    ):
         raise MemoryError("invalid_input")
     state = await lock_state(connection)
     admitted = cast(int, state["leaf_count"])
@@ -1150,7 +1157,7 @@ async def complete_compaction(
             sibling = await fixed_sibling(
                 connection, child, _bound(admitted, task.publish_cutoff), revision
             )
-            if sibling is not None:
+            if sibling is not None and await _unconsumed(connection, (child.id,)):
                 rearm.add(max(child.id, sibling.id))
     work = memory_compaction_work
     rows = (
@@ -1175,18 +1182,27 @@ async def complete_compaction(
         .all()
     )
     by_id = {row["id"]: row for row in rows}
-    settled = {
-        row["node_id"]: row["id"]
+    settled = [
+        row["id"]
         for row in rows
-        if row["kind"] == "pair"
+        if row["node_id"] in rearm
         and row["state"] == "done"
         and row["result_node_id"] is None
+    ]
+    reset = {
+        "packet": None,
+        "claim": None,
+        "error": None,
+        "attempts": 0,
+        "due": datetime.now(UTC),
     }
+    if settled:
+        await connection.execute(
+            update(work).where(work.c.id.in_(settled)).values(state="pending", **reset)
+        )
     accepted: list[GraphNode] = []
     leaves = False
     for task in tasks:
-        if task.kind == "select":
-            raise MemoryError("invalid_input")
         row = by_id.get(task.work_id)
         if row is None:
             raise MemoryError("not_found")
@@ -1194,6 +1210,7 @@ async def complete_compaction(
         if (
             row["claim"] != task.claim
             or not packet
+            or packet["phase"] != task.kind
             or _digest(packet) != task.input_digest
         ):
             continue
@@ -1262,12 +1279,15 @@ async def complete_compaction(
             else:
                 anchor = children[cast(int, row["node_id"])]
                 partner = cast(str, decision["partner"])
-                issued = {decision["preferred"]} | {
-                    id
-                    for read in cast(list[dict[str, object]], decision["reads"])
-                    for id in cast(list[str], read["ids"])
-                }
-                if partner not in issued or {anchor.id, int(partner)} != set(ids):
+                issued = _issued_ids(
+                    cast(str | None, decision["preferred"]),
+                    cast(list[_SearchReceipt], decision["reads"]),
+                )
+                if (
+                    partner not in issued
+                    or {anchor.id, int(partner)} != set(ids)
+                    or (anchor.level == 0 and isinstance(anchor.origin, OrdinaryBlock))
+                ):
                     raise MemoryError("source_conflict")
                 valid = (
                     bool(
@@ -1284,26 +1304,7 @@ async def complete_compaction(
                     is None
                 )
             if not valid:
-                reset = {
-                    "packet": None,
-                    "claim": None,
-                    "error": None,
-                    "attempts": 0,
-                    "due": datetime.now(UTC),
-                }
                 await _change_work(connection, task.work_id, **reset)
-                for child in (left, right):
-                    sibling = await fixed_sibling(
-                        connection, child, live_bound, revision
-                    )
-                    if sibling is not None and await _unconsumed(
-                        connection, (child.id,)
-                    ):
-                        sleeping = settled.get(max(child.id, sibling.id))
-                        if sleeping is not None:
-                            await _change_work(
-                                connection, sleeping, state="pending", **reset
-                            )
                 continue
             level, first, last = (
                 left.level + 1,
@@ -1783,7 +1784,6 @@ async def verify_pairing(connection: AsyncConnection, cutoff: int) -> dict[str, 
     if bound > state["view_through"]:
         raise MemoryError("compaction_blocked")
     node = memory_node
-    edge = memory_node_child
     work = memory_compaction_work
     awaiting = await connection.scalar(
         select(
@@ -1834,135 +1834,87 @@ async def verify_pairing(connection: AsyncConnection, cutoff: int) -> dict[str, 
     )
     if invalid_leaves:
         raise MemoryError("source_conflict")
-    child = node.alias("child")
-    child_a = edge.alias("child_a")
-    child_b = edge.alias("child_b")
-    left = child.alias("left_node")
-    right = child.alias("right_node")
-    selected = work.alias("selected_pair")
-    partner = selected.c.packet["decision"]["partner"].astext
-    fixed = selected.c.packet["decision"]["kind"].astext == "fixed"
-    valid_parent_receipt = exists(
-        select(selected.c.id).where(
-            selected.c.kind == "pair",
-            selected.c.state == "done",
-            selected.c.result_node_id == node.c.id,
-            selected.c.packet["phase"].astext == "merge",
-            or_(
-                and_(
-                    fixed,
-                    node.c.start_slot == left.c.start_slot,
-                    right.c.start_slot
-                    == left.c.start_slot
-                    + sql_cast(1, BigInteger).bitwise_lshift(left.c.level),
-                    left.c.conversation_id == right.c.conversation_id,
-                ),
-                and_(
-                    selected.c.packet["decision"]["kind"].astext == "model",
-                    selected.c.packet["decision"]["input_digest"].astext.is_not(None),
-                    node.c.start_slot.is_(None),
-                    or_(
-                        left.c.level > 0,
-                        and_(left.c.start_slot.is_(None), right.c.start_slot.is_(None)),
-                    ),
-                ),
-            ),
-            or_(
-                and_(
-                    selected.c.node_id == left.c.id,
-                    partner == sql_cast(right.c.id, Text),
-                ),
-                and_(
-                    selected.c.node_id == right.c.id,
-                    partner == sql_cast(left.c.id, Text),
-                ),
-            ),
-        )
-    ).correlate(node, left, right)
     invalid = await connection.scalar(
-        select(
-            exists(
-                select(node.c.id)
-                .outerjoin(
-                    child_a, and_(child_a.c.parent_id == node.c.id, child_a.c.side == 0)
-                )
-                .outerjoin(
-                    child_b, and_(child_b.c.parent_id == node.c.id, child_b.c.side == 1)
-                )
-                .outerjoin(left, left.c.id == child_a.c.child_id)
-                .outerjoin(right, right.c.id == child_b.c.child_id)
-                .where(
-                    node.c.last_position < bound,
-                    or_(
-                        and_(
-                            node.c.level == 0,
-                            or_(left.c.id.is_not(None), right.c.id.is_not(None)),
-                        ),
-                        and_(
-                            node.c.level > 0,
-                            or_(
-                                left.c.id.is_(None),
-                                right.c.id.is_(None),
-                                left.c.level != node.c.level - 1,
-                                right.c.level != node.c.level - 1,
-                                node.c.first_position
-                                != func.least(
-                                    left.c.first_position, right.c.first_position
-                                ),
-                                node.c.last_position
-                                != func.greatest(
-                                    left.c.last_position, right.c.last_position
-                                ),
-                                left.c.first_position > right.c.first_position,
-                                node.c.conversation_id.is_distinct_from(
-                                    case(
-                                        (
-                                            left.c.conversation_id
-                                            == right.c.conversation_id,
-                                            left.c.conversation_id,
-                                        ),
-                                        else_=None,
+        sql("""
+            SELECT EXISTS (
+                SELECT FROM memory_node n
+                LEFT JOIN memory_node_child ea ON ea.parent_id = n.id AND ea.side = 0
+                LEFT JOIN memory_node_child eb ON eb.parent_id = n.id AND eb.side = 1
+                LEFT JOIN memory_node a ON a.id = ea.child_id
+                LEFT JOIN memory_node b ON b.id = eb.child_id
+                LEFT JOIN memory_compaction_work w
+                    ON w.node_id = n.id AND w.kind = 'pair'
+                LEFT JOIN memory_compaction_work receipt
+                    ON receipt.kind = 'pair' AND receipt.result_node_id = n.id
+                CROSS JOIN LATERAL (
+                    SELECT receipt.packet -> 'decision' AS decision,
+                        CASE WHEN a.conversation_id = b.conversation_id
+                             THEN a.conversation_id END AS chat,
+                        CASE WHEN a.conversation_id = b.conversation_id
+                             THEN least(a.first_sequence, b.first_sequence) END AS seq,
+                        greatest(a.activity_at, b.activity_at) AS activity,
+                        CASE WHEN a.activity_at = b.activity_at
+                             THEN a.activity_is_receipt AND b.activity_is_receipt
+                             WHEN a.activity_at > b.activity_at
+                             THEN a.activity_is_receipt
+                             ELSE b.activity_is_receipt END AS is_receipt
+                ) expected
+                WHERE n.last_position < :bound AND (
+                    w.state IS DISTINCT FROM 'done'
+                    OR NOT coalesce((w.packet ->> 'phase') = ANY (
+                        CASE WHEN w.result_node_id IS NOT NULL THEN ARRAY['merge']
+                             ELSE ARRAY['abstained','structural'] END
+                    ), false)
+                    OR (n.level = 0 AND (a.id IS NOT NULL OR b.id IS NOT NULL))
+                    OR (n.level > 0 AND (
+                        a.id IS NULL OR b.id IS NULL
+                        OR a.level <> n.level - 1 OR b.level <> n.level - 1
+                        OR a.first_position <> n.first_position
+                        OR a.first_position > b.first_position
+                        OR n.last_position <> greatest(a.last_position, b.last_position)
+                        OR n.conversation_id IS DISTINCT FROM expected.chat
+                        OR n.first_sequence IS DISTINCT FROM expected.seq
+                        OR n.activity_at IS DISTINCT FROM expected.activity
+                        OR n.activity_is_receipt IS DISTINCT FROM expected.is_receipt
+                        OR (n.match_text <> '') <>
+                            (a.match_text <> '' OR b.match_text <> '')
+                        OR receipt.state IS DISTINCT FROM 'done'
+                        OR receipt.packet ->> 'phase' IS DISTINCT FROM 'merge'
+                        OR receipt.claim IS NULL
+                        OR expected.decision ->> 'partner' IS NULL
+                        OR ARRAY[
+                            receipt.node_id, (expected.decision ->> 'partner')::bigint
+                        ]
+                            NOT IN (ARRAY[a.id,b.id], ARRAY[b.id,a.id])
+                        OR CASE expected.decision ->> 'kind'
+                            WHEN 'fixed' THEN
+                                expected.chat IS NULL OR n.start_slot IS NULL
+                                OR a.start_slot IS DISTINCT FROM n.start_slot
+                                OR b.start_slot IS DISTINCT FROM
+                                    n.start_slot + (1::bigint << a.level)
+                            WHEN 'model' THEN
+                                n.start_slot IS NOT NULL OR receipt.node_id <=
+                                    (expected.decision ->> 'partner')::bigint
+                                OR (a.level = 0 AND (a.start_slot IS NOT NULL
+                                    OR b.start_slot IS NOT NULL))
+                                OR expected.decision ->> 'input_digest' IS NULL
+                                OR NOT (
+                                    coalesce(expected.decision ->> 'preferred'
+                                        = expected.decision ->> 'partner', false)
+                                    OR EXISTS (
+                                        SELECT FROM jsonb_array_elements(
+                                            expected.decision -> 'reads'
+                                        ) search
+                                        WHERE search -> 'ids'
+                                            ? (expected.decision ->> 'partner')
                                     )
-                                ),
-                                node.c.first_sequence.is_distinct_from(
-                                    case(
-                                        (
-                                            left.c.conversation_id
-                                            == right.c.conversation_id,
-                                            func.least(
-                                                left.c.first_sequence,
-                                                right.c.first_sequence,
-                                            ),
-                                        ),
-                                        else_=None,
-                                    )
-                                ),
-                                ~valid_parent_receipt,
-                            ),
-                        ),
-                        ~exists(
-                            select(work.c.id).where(
-                                work.c.kind == "pair",
-                                work.c.node_id == node.c.id,
-                                work.c.state == "done",
-                                or_(
-                                    and_(
-                                        work.c.result_node_id.is_not(None),
-                                        work.c.packet["phase"].astext == "merge",
-                                    ),
-                                    and_(
-                                        work.c.result_node_id.is_(None),
-                                        work.c.packet["phase"].astext.in_(
-                                            ("abstained", "structural")
-                                        ),
-                                    ),
-                                ),
-                            )
-                        ),
-                    ),
+                                )
+                            ELSE true END
+                    ))
                 )
             )
-        )
+            """),
+        {"bound": bound},
     )
     if invalid:
         raise MemoryError("source_conflict")
