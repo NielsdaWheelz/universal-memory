@@ -19,42 +19,18 @@ from pydantic import (
     model_validator,
 )
 
-from .capture_identity import (
-    Account as Account,
-)
-from .capture_identity import (
-    Closed as Closed,
-)
-from .capture_identity import (
-    Lane as Lane,
-)
-from .capture_identity import (
-    Machine as Machine,
-)
-from .capture_identity import (
-    NativeProvider as NativeProvider,
-)
-from .capture_identity import (
-    NexusDigest as NexusDigest,
-)
-from .capture_identity import (
-    NexusProgress as NexusProgress,
-)
-from .capture_identity import (
-    NexusSequence as NexusSequence,
-)
-from .capture_identity import (
-    NexusStatus as NexusStatus,
-)
-from .capture_identity import (
-    NexusTime as NexusTime,
-)
-from .capture_identity import (
-    NexusUUID as NexusUUID,
-)
-from .capture_identity import (
-    supports_account as supports_account,
-)
+from .capture_identity import Account as Account
+from .capture_identity import Closed as Closed
+from .capture_identity import Lane as Lane
+from .capture_identity import Machine as Machine
+from .capture_identity import NativeProvider as NativeProvider
+from .capture_identity import NexusDigest as NexusDigest
+from .capture_identity import NexusProgress as NexusProgress
+from .capture_identity import NexusSequence as NexusSequence
+from .capture_identity import NexusStatus as NexusStatus
+from .capture_identity import NexusTime as NexusTime
+from .capture_identity import NexusUUID as NexusUUID
+from .capture_identity import supports_account as supports_account
 from .policy import (
     BATCH_EVENTS,
     CURSOR_CHARACTERS,
