@@ -6,7 +6,7 @@ from uuid import UUID
 
 from pydantic import model_validator
 
-from .types import Closed, NexusDigest, NexusProgress, NexusTime, NexusUUID
+from .capture_identity import Closed, NexusDigest, NexusProgress, NexusTime, NexusUUID
 
 REGISTRATION_ROW = """
 SELECT capture_id, native_id, capture_after_event_id, captured_from,
