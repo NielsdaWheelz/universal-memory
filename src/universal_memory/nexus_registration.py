@@ -1,8 +1,7 @@
 """Nexus capture identity shared by its service and the stopped operator."""
 
-from collections.abc import Mapping
 from datetime import UTC, datetime
-from typing import Self, cast
+from typing import Protocol, Self, cast
 from uuid import UUID
 
 from pydantic import model_validator
@@ -32,7 +31,11 @@ class NexusRegistration(Closed):
         return self
 
 
-def registration_from_row(row: Mapping[str, object]) -> NexusRegistration:
+class _RegistrationRow(Protocol):
+    def __getitem__(self, key: str, /) -> object: ...
+
+
+def registration_from_row(row: _RegistrationRow) -> NexusRegistration:
     checkpoint = cast(str | None, row["checkpoint_event_id"])
     return NexusRegistration(
         capture_id=cast(UUID, row["capture_id"]),
