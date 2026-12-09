@@ -144,7 +144,10 @@ def _event_boundary(
 
 
 def _complete_event(cutoff: int) -> ColumnElement[bool]:
-    return memory_leaf.c.position + _HEAD.c.part_count <= cutoff
+    return and_(
+        memory_leaf.c.position < cutoff,
+        memory_leaf.c.position + _HEAD.c.part_count <= cutoff,
+    )
 
 
 def _same_owner_message(
