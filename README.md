@@ -8,13 +8,11 @@ inference, embedding requests, scheduling and transports.
 `MemoryStore(read_engine, result_size=..., view_size=...)` serves one corpus. pass
 the same bounded read engine and exact transport-result and prompt-view size
 functions at composition. `view_size(text)` measures the actual host section,
-including escaping and framing; use that same section for main, compactor and
-dream views and `llm_tools.prompt_json_text(sample_values)`. present those samples
-as `PromptJson(sample_values)` under that section. reads use
-read-only transactions with a five-second statement timeout. writes accept an
-active `AsyncConnection`; they never commit or open another writer.
+including escaping and framing. use that same section for main and compactor
+views. reads use read-only transactions with a five-second statement timeout.
+writes accept an active `AsyncConnection`. they never commit or open another writer.
 
-`render_view` and `render_dream_view` present each node as
+`render_ready_view` presents each node as
 `start+count|<json string>`, using `llm_tools.prompt_json_text` to preserve raw
 text reversibly. originals and structured api values stay unencoded. a constant
 historical-evidence title precedes the nodes; changing coverage or interval
@@ -43,12 +41,14 @@ metadata follows them. appending nodes preserves the earlier node prefix.
   the collector resends its frozen events individually in order, commits the
   valid preceding prefix and parks at the first rejected event. it never crops
   evidence or rereads native history during that recovery.
-- `append_note` and `recover_note` accept host-built `NoteProducer`: native
-  `Submission(kind="native", ...)` or `NexusSubmission(kind="nexus",
-  client="nexus-owner", ...)`. both tags are required. native identities remain
-  unchanged; nexus identities include the configured owner uuid. identical retries
-  return the original receipt and conflicting reuse fails. nexus notes retain their
-  tagged attribution with null native provider/machine/account provenance.
+- `append_note` and `recover_note` accept a host-built `NoteProducer`.
+  both uuid5 formulas use `NAMESPACE_URL` and prefix the canonical json identity.
+  `Submission` and `NexusSubmission` retain `urn:jarvis:memory-save-note:`.
+  `TailscaleSubmission` uses `urn:memory:save-note:v2:` with the stable node
+  principal, url label and submission uuid. reads expose the principal as
+  machine and the label as account, with no native provider. nexus notes keep
+  all three fields null. identical retries return the original receipt.
+  changing the text or conversation association under that id fails.
 - nexus capture is a separate account-owned source, not a native lane.
   `register_nexus_source(connection, NexusActivate)` fixes its capture id and
   inclusive first question sequence; an exact retry returns the same registration.
@@ -69,7 +69,7 @@ metadata follows them. appending nodes preserves the earlier node prefix.
   id, export sequence, envelope digest and event count from nexus metadata;
   original records and public reads retain them. tool records are stored receipts,
   not reconstructed transient outputs.
-- `next_compaction` produces one immutable `CompactionBatch`: up to eight paid
+- `next_compaction()` reads one immutable `CompactionBatch` with up to eight paid
   `tasks`, up to 128 deterministic `copies`, and one bounded completed-prefix
   context ending before the earliest paid source. complete sources at most 2,048
   utf-8 bytes are copied byte-exact, including whitespace; they consume no paid
@@ -79,44 +79,36 @@ metadata follows them. appending nodes preserves the earlier node prefix.
   the model packet and packs initial and retry subsets under the actual request
   bound with whole sources. the host binds each returned summary to its source
   address and requires the source to support that summary.
-  `complete_compaction(connection, batch, results)` accepts only paid addressed
-  `Node` results. it validates the entire identity set, sources and byte bounds
-  before inserting anything, then writes all copies/results and both frontiers
-  together in the caller's transaction. inferred prose is stripped; copies remain
-  exact. the ready cache learns only from later committed reads, so rollback cannot
-  enable a parent. no singleton compaction interface or durable job state remains.
+  the host serializes selection and completion. `complete_compaction`
+  strips and bounds generated text, then writes copies, addressed
+  results and both frontiers in the caller's transaction. the ready cache learns
+  only from committed reads, so rollback cannot enable a parent.
+  `park_compaction(connection, task)` defers selection for 5, 10, 20, 40 and then
+  60 minutes on successive failures. errors without a deadline are due immediately.
+  only completion of the recorded range clears the error.
 - `ready_view` returns one immutable value with the complete ready prefix and
   up to four attributed recent owner exchanges, independent of inference.
   `render_ready_view` and `render_nexus_ready_view` expose the actual prefix
   and admission cutoffs. fitting accounts for both rendered envelopes.
   `view` pages whole nodes and exchanges with the disposable cursor, and
-  `collect_ready_view` validates a complete sequence. `main_view` prepares
-  complete fixed-cutoff coverage for maintenance. `zoom`, `date`, `search`
+  `collect_ready_view` validates a complete sequence. `zoom`, `date`, `search`
   and `open` enforce the admitted cutoff independently of prefix coverage.
   use an excerpt's event identity to reopen every retained source part.
   pass a returned node's `generation`, `start` and `count` to `zoom`. use the
   same generation with `date`, and use `node.reference` to cite the range.
-  unqualified older coordinates return `retired_range`. when rendering a dream,
-  pass `generation=seed.generation` to `render_dream_view`.
-  paged opens from the prior generation
-  return `stale_view`. surviving record and event identities still open. removed
-  records and events return `retired` from a body-free address table outside
-  the tree and search. saved synthesis retains the generation of its evidence.
+  unqualified older coordinates return `retired_range`. paged opens from the
+  prior generation return `stale_view`. surviving record and event identities
+  still open. removed records and events return `retired` from a body-free
+  address table outside the tree and search. saved synthesis retains the
+  generation of its evidence.
 - `embedding_candidates` selects ordered eligible records with null vectors.
-  `write_embeddings` validates a batch and writes it in the caller's
-  transaction. the host owns leadership, provider dispatch and retry.
+  `write_embeddings` writes host-validated vectors in the caller's transaction.
+  the host owns batch size, leadership, provider dispatch and retry.
   `search` takes one query vector and reads ranks and coverage in one snapshot.
   its previews and `open` window previews in `window.records` carry a `ref` for
   the retained part and, for source parts, a `full_event` for opening the event.
-- `dream_input` selects eligible new seeds only through committed ready coverage,
-  retaining its full admitted cutoff for reads and references. unbuilt/unselected
-  seeds stay pending; no new ready interval returns no seed or sample. it excludes
-  prior syntheses from seeds and samples older original identities.
-  `complete_dream` appends attributed notes and advances the physical cursor
-  atomically. `claim_nightly` records one admitted attempt.
-- `status`, `retry_capture`, `retry_compression` and `rebuild` support stopped
-  maintenance. full rebuild clears derived vectors/tree, preserving originals,
-  positions and dream progress.
+- `status` reports compression, embeddings, gaps and capture progress.
+  `retry_capture` clears a capture error.
 
 `schema.MEMORY_TABLES` exports the six added tables. `schema.memory_log` and
 `schema.memory_summary` bind the two preserved stores; the host owns their existing

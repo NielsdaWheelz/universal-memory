@@ -3,15 +3,14 @@ from __future__ import annotations
 import os
 import unittest
 from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 from uuid import uuid4
 
-from sqlalchemy import insert, select, text
+from sqlalchemy import insert, select, text, update
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from universal_memory import (
     Conversation,
-    DreamNote,
-    DreamResult,
     Event,
     Lane,
     MemoryError,
@@ -20,7 +19,7 @@ from universal_memory import (
     OpenInput,
     Record,
     SearchInput,
-    Submission,
+    TailscaleSubmission,
     normalize_event,
 )
 from universal_memory.policy import (
@@ -31,7 +30,7 @@ from universal_memory.policy import (
     encoded_size,
 )
 from universal_memory.schema import install_guards, memory_state, metadata
-from universal_memory.types import Occurrence
+from universal_memory.types import Occurrence, Provenance
 
 
 @unittest.skipUnless(
@@ -51,97 +50,150 @@ class Completion(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         await self.engine.dispose()
 
-    async def test_note_tree_dream_and_repair_completion(self) -> None:
-        submission = Submission(
-            kind="native",
-            machine="devbox",
-            account="jarvis",
-            provider="jarvis",
+    async def test_tailscale_note_replay_and_read(self) -> None:
+        submission = TailscaleSubmission(
+            principal="ts-node:stable",
+            label="agy-personal",
             submission_id=uuid4(),
+            native_conversation_id="thread",
         )
         async with self.engine.begin() as connection:
-            receipt = await self.store.append_note(
-                connection, "working hypothesis: the pilot failed", submission
-            )
-            self.assertEqual(
-                receipt,
+            receipt = await self.store.append_note(connection, "pilot", submission)
+        other = submission.model_copy(update={"native_conversation_id": None})
+        async with self.engine.begin() as connection:
+            for save in (self.store.append_note, self.store.recover_note):
+                self.assertEqual(await save(connection, "pilot", submission), receipt)
+                with self.assertRaisesRegex(MemoryError, "^submission_conflict$"):
+                    await save(connection, "changed", submission)
+                with self.assertRaisesRegex(MemoryError, "^submission_conflict$"):
+                    await save(connection, "pilot", other)
+        self.assertEqual(await self.store.cutoff(), 1)
+        found = await self.store.search(
+            SearchInput(query="pilot"), [1.0] + [0.0] * 1535
+        )
+        (hit,) = found.records
+        self.assertEqual(hit.id, receipt.id)
+        opened = await self.store.open(OpenInput(identities=(hit.reference,)))
+        (original,) = opened.records
+        assert original.kind == "note"
+        self.assertEqual(
+            original.provenance,
+            Provenance(
+                machine=submission.principal,
+                account=submission.label,
+                native_conversation_id="thread",
+                created_at=receipt.created_at,
+                agent_submission=submission,
+            ),
+        )
+        self.assertEqual(hit.provenance, original.provenance)
+
+    async def append_notes(self, sizes: list[int]) -> None:
+        async with self.engine.begin() as connection:
+            for size in sizes:
                 await self.store.append_note(
-                    connection, "working hypothesis: the pilot failed", submission
-                ),
-            )
-            with self.assertRaises(MemoryError) as failure:
-                await self.store.append_note(connection, "changed", submission)
-            self.assertEqual(failure.exception.code, "submission_conflict")
-        while True:
-            async with self.engine.begin() as connection:
-                task = await self.store.next_compaction(connection)
-            if task is None:
-                break
-            async with self.engine.begin() as connection:
-                changed = task.model_copy(
-                    update={
-                        "copies": (
-                            task.copies[0].model_copy(update={"text": "\x00"}),
-                            *task.copies[1:],
-                        )
-                    }
-                )
-                with self.assertRaises(MemoryError) as failure:
-                    await self.store.complete_compaction(connection, changed, ())
-                self.assertEqual(failure.exception.code, "source_conflict")
-                await self.store.complete_compaction(
                     connection,
-                    task,
-                    tuple(
-                        Node(
-                            start=item.start,
-                            count=item.count,
-                            text="attributed summary",
-                        )
-                        for item in task.tasks
+                    "x" * size,
+                    TailscaleSubmission(
+                        principal="ts-node:a", label="jarvis", submission_id=uuid4()
                     ),
                 )
-        view = await self.store.main_view(1)
-        self.assertEqual((view[0].start, view[0].count), (0, 1))
-        seed = await self.store.dream_input(cutoff=1)
-        result = DreamResult(
-            notes=(
-                DreamNote(
-                    text=(
-                        "agent interpretation: a failed pilot "
-                        "leaves the hypothesis unresolved"
-                    ),
-                    references=seed.references[:1],
-                ),
-            )
-        )
+
+    async def test_legacy_error_is_due_and_counts_as_one_failure(self) -> None:
+        await self.append_notes([1_200, 1_200])
+        leaves = await self.store.next_compaction()
+        assert leaves is not None
+        self.assertEqual(len(leaves.copies), 2)
         async with self.engine.begin() as connection:
-            notes = await self.store.complete_dream(
-                connection, seed, result, seed.references
-            )
-            self.assertEqual(len(notes), 1)
-            self.assertEqual(
-                await connection.scalar(select(memory_state.c.dream_through)), 1
-            )
-            self.assertEqual(
-                await connection.scalar(select(memory_state.c.leaf_count)), 2
-            )
-        async with self.engine.begin() as connection:
-            with self.assertRaises(MemoryError):
-                await self.store.complete_dream(
-                    connection, seed, result, seed.references
+            await self.store.complete_compaction(connection, leaves, ())
+
+        error = select(memory_state.c.compaction_error)
+        for start in (52978, 0):
+            legacy = {"code": "inference_failed", "count": 2, "start": start}
+            async with self.engine.begin() as connection:
+                await connection.execute(
+                    update(memory_state).values(compaction_error=legacy)
                 )
-            await self.store.rebuild(connection)
-            self.assertEqual(
-                await connection.scalar(select(memory_state.c.dream_through)), 1
+            batch = await MemoryStore(self.engine).next_compaction()
+            assert batch is not None
+            self.assertEqual([(t.start, t.count) for t in batch.tasks], [(0, 2)])
+            async with self.engine.begin() as connection:
+                recorded = await connection.scalar(error)
+                self.assertEqual(recorded, legacy)
+                assert recorded is not None
+                self.assertIsNone(recorded.get("retry_after"))
+                await self.store.park_compaction(connection, batch.tasks[0])
+                parked = await connection.scalar(error)
+                assert parked is not None
+                self.assertEqual(parked["attempts"], 2)
+
+    async def test_compaction_backoff(self) -> None:
+        await self.append_notes([NODE_HARD_BYTES])
+        batch = await self.store.next_compaction()
+        assert batch is not None
+        (task,) = batch.tasks
+        error = memory_state.c.compaction_error
+        now = datetime(2026, 12, 15, tzinfo=UTC)
+        with patch("universal_memory.tree.datetime", wraps=datetime) as clock:
+            for attempts, delay in enumerate((5, 10, 20, 40, 60, 60), 1):
+                clock.now.return_value = now
+                now += timedelta(minutes=delay)
+                expected = {
+                    "start": task.start,
+                    "count": task.count,
+                    "attempts": attempts,
+                    "retry_after": now.isoformat(),
+                }
+                async with self.engine.begin() as connection:
+                    await self.store.park_compaction(connection, task)
+                    self.assertEqual(await connection.scalar(select(error)), expected)
+                clock.now.return_value = now - timedelta(microseconds=1)
+                self.assertIsNone(await self.store.next_compaction())
+                clock.now.return_value = now
+                self.assertEqual(await self.store.next_compaction(), batch)
+
+    async def test_only_exact_completion_clears_compaction_error(self) -> None:
+        await self.append_notes([1_200] * 16 + [NODE_HARD_BYTES])
+        batch = await self.store.next_compaction()
+        assert batch is not None
+        self.assertEqual(len(batch.copies), 16)
+        (task,) = batch.tasks
+        self.assertEqual((task.start, task.count), (16, 1))
+        error = memory_state.c.compaction_error
+        async with self.engine.begin() as connection:
+            await self.store.park_compaction(connection, task)
+            parked = await connection.scalar(select(error))
+            assert parked is not None
+            await self.store.complete_compaction(
+                connection, batch.model_copy(update={"tasks": ()}), ()
             )
-        vector = [1.0] + [0.0] * 1535
-        found = await self.store.search(SearchInput(query="pilot"), vector)
-        self.assertGreater(found.candidates, 0)
-        opened = await self.store.open(
-            OpenInput(identities=(found.records[0].reference,))
-        )
-        self.assertTrue(opened.records)
+            self.assertEqual(await connection.scalar(select(error)), parked)
+
+        with patch("universal_memory.tree.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromisoformat(parked["retry_after"])
+            parents = await self.store.next_compaction()
+            assert parents is not None
+            self.assertEqual(
+                [(item.start, item.count) for item in parents.tasks],
+                [(start, 2) for start in range(0, 16, 2)],
+            )
+            results = tuple(
+                Node(start=item.start, count=item.count, text="parent")
+                for item in parents.tasks
+            )
+            async with self.engine.begin() as connection:
+                await self.store.complete_compaction(connection, parents, results)
+                self.assertEqual(await connection.scalar(select(error)), parked)
+
+            retry = await self.store.next_compaction()
+            assert retry is not None
+            self.assertEqual(retry.tasks, (task,))
+            async with self.engine.begin() as connection:
+                summary = Node(start=task.start, count=task.count, text=" summary ")
+                await self.store.complete_compaction(connection, retry, (summary,))
+                self.assertTrue(await connection.scalar(select(error.is_(None))))
+        view = await self.store.ready_view()
+        self.assertEqual(view.nodes[-1], Node(start=16, count=1, text="summary"))
 
     async def test_orientation_recovers_retained_originals_and_late_history(
         self,
@@ -220,11 +272,7 @@ class Completion(unittest.IsolatedAsyncioTestCase):
                 now + timedelta(hours=1),
                 expected_capture_generation=late.capture_generation,
             )
-        while True:
-            async with self.engine.begin() as connection:
-                batch = await self.store.next_compaction(connection)
-            if batch is None:
-                break
+        while batch := await self.store.next_compaction():
             async with self.engine.begin() as connection:
                 await self.store.complete_compaction(
                     connection,

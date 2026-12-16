@@ -1,15 +1,13 @@
 from __future__ import annotations
 
-import heapq
-import logging
 from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
 from functools import cmp_to_key
-from itertools import batched, pairwise
-from time import perf_counter
+from itertools import pairwise
 from typing import cast
 
 from llm_tools import prompt_json_text
-from sqlalchemy import delete, insert, select, text, tuple_, update
+from sqlalchemy import insert, null, select, tuple_, update
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -23,17 +21,14 @@ from .policy import (
     MAIN_LOWER_BYTES,
     MAIN_UPPER_BYTES,
     NODE_HARD_BYTES,
-    MemoryError,
     bounded_text,
     canonical_json,
-    utf8_size,
 )
 from .schema import (
     memory_leaf,
     memory_log,
     memory_node,
     memory_state,
-    memory_summary,
     source_conversation,
     source_record,
 )
@@ -42,17 +37,13 @@ from .types import (
     CompactionBatch,
     CompactionTask,
     Node,
-    RangeReference,
 )
 
 type Key = tuple[int, int]
 type ViewSize = Callable[[str], int]
 
-LOGGER = logging.getLogger(__name__)
-
 
 def key(start: int, count: int) -> Key:
-    RangeReference(start=start, count=count)
     return count.bit_length() - 1, start // count
 
 
@@ -61,33 +52,18 @@ def node(key: Key, text: str) -> Node:
     return Node(start=index * 2**level, count=2**level, text=text)
 
 
-def _render_lines(nodes: Sequence[Node]) -> str:
-    return "\n".join(
+def render(
+    nodes: Sequence[Node], through: int, *, generation: ArchiveGeneration
+) -> str:
+    lines = "\n".join(
         f"{item.start}+{item.count}|{prompt_json_text(item.text)}" for item in nodes
     )
-
-
-def render(
-    nodes: Sequence[Node], through: int, *, generation: ArchiveGeneration = 1
-) -> str:
-    return f"historical evidence\n{_render_lines(nodes)}\ncoverage [0,{through})" + (
+    return f"historical evidence\n{lines}\ncoverage [0,{through})" + (
         f", generation={generation}" if generation != 1 else ""
     )
 
 
-def render_dream_view(
-    nodes: Sequence[Node], start: int, end: int, *, generation: ArchiveGeneration = 1
-) -> str:
-    return (
-        f"new historical evidence\n{_render_lines(nodes)}\n"
-        f"eligible physical interval [{start},{end})"
-        + (f", generation={generation}" if generation != 1 else "")
-    )
-
-
-def rendered_size(
-    nodes: Sequence[Node], through: int, view_size: ViewSize = utf8_size
-) -> int:
+def rendered_size(nodes: Sequence[Node], through: int, view_size: ViewSize) -> int:
     return view_size(render(nodes, through, generation=ARCHIVE_GENERATION))
 
 
@@ -111,57 +87,35 @@ async def texts(connection: AsyncConnection, keys: Sequence[Key]) -> dict[Key, s
     }
 
 
-def frontier(value: object) -> list[Key]:
-    if not isinstance(value, list):
-        raise MemoryError("compaction_blocked")
-    return [cast(Key, tuple(item)) for item in cast(list[list[int]], value)]
-
-
 async def load_frontier(
-    connection: AsyncConnection, parts: Sequence[Key], through: int
-) -> tuple[Node, ...]:
-    built = await texts(connection, parts)
-    result: list[Node] = []
-    position = 0
-    for item in parts:
-        if item not in built:
-            raise MemoryError("compaction_blocked")
-        value = node(item, built[item])
-        if value.start != position:
-            raise MemoryError("compaction_blocked")
-        result.append(value)
-        position += value.count
-    if position != through:
-        raise MemoryError("compaction_blocked")
-    return tuple(result)
+    connection: AsyncConnection, parts: Sequence[Sequence[int]]
+) -> list[Node]:
+    keys = [(level, index) for level, index in parts]
+    built = await texts(connection, keys)
+    return [node(item, built[item]) for item in keys]
 
 
 async def clip_nodes(
-    connection: AsyncConnection, nodes: Sequence[Node], start: int, end: int
+    connection: AsyncConnection, nodes: Sequence[Node], end: int
 ) -> list[Node]:
     result: list[Node] = []
     for item in nodes:
         right = item.start + item.count
-        if right <= start or item.start >= end:
-            continue
-        if item.start >= start and right <= end:
+        if item.start >= end:
+            break
+        if right <= end:
             result.append(item)
         else:
-            if item.count == 1:
-                raise MemoryError("invalid_input")
             child_count = item.count // 2
             child_keys = (
                 key(item.start, child_count),
                 key(item.start + child_count, child_count),
             )
             children = await texts(connection, child_keys)
-            if len(children) != 2:
-                raise MemoryError("unavailable")
             result.extend(
                 await clip_nodes(
                     connection,
                     [node(child, children[child]) for child in child_keys],
-                    start,
                     end,
                 )
             )
@@ -181,20 +135,16 @@ async def coarsen(
     lower: int,
     upper: int,
     shrinking: bool,
-    measure: Callable[[Sequence[Node]], int] | None = None,
     *,
-    view_size: ViewSize = utf8_size,
-) -> tuple[list[Node], bool]:
-    render_size: Callable[[Sequence[Node]], int] = measure or (
-        lambda values: rendered_size(values, through, view_size)
-    )
-    size = render_size(nodes)
+    view_size: ViewSize,
+) -> bool:
+    size = rendered_size(nodes, through, view_size)
     shrinking = shrinking or size > upper
     while shrinking and size > lower:
         if not await merge_next(connection, nodes, through):
-            return nodes, True
-        size = render_size(nodes)
-    return nodes, False
+            return True
+        size = rendered_size(nodes, through, view_size)
+    return False
 
 
 async def merge_next(
@@ -202,11 +152,7 @@ async def merge_next(
 ) -> bool:
     pairs: list[tuple[int, Key, tuple[int, int]]] = []
     for index, (left, right) in enumerate(pairwise(nodes)):
-        if (
-            left.count == right.count
-            and left.start % (2 * left.count) == 0
-            and right.start == left.start + left.count
-        ):
+        if left.count == right.count and left.start % (2 * left.count) == 0:
             pairs.append(
                 (
                     index,
@@ -231,10 +177,8 @@ async def advance_views(
     connection: AsyncConnection, state: RowMapping, view_size: ViewSize
 ) -> None:
     through = cast(int, state["view_through"])
-    main = list(await load_frontier(connection, frontier(state["main_parts"]), through))
-    compact = list(
-        await load_frontier(connection, frontier(state["compact_parts"]), through)
-    )
+    main = await load_frontier(connection, state["main_parts"])
+    compact = await load_frontier(connection, state["compact_parts"])
     main_shrinking = cast(bool, state["main_shrinking"])
     compact_shrinking = cast(bool, state["compact_shrinking"])
     total = cast(int, state["leaf_count"])
@@ -248,7 +192,7 @@ async def advance_views(
             main.append(leaf)
             compact.append(leaf)
             through += 1
-            main, main_shrinking = await coarsen(
+            main_shrinking = await coarsen(
                 connection,
                 main,
                 through,
@@ -257,7 +201,7 @@ async def advance_views(
                 main_shrinking,
                 view_size=view_size,
             )
-            compact, compact_shrinking = await coarsen(
+            compact_shrinking = await coarsen(
                 connection,
                 compact,
                 through,
@@ -269,7 +213,7 @@ async def advance_views(
         if through != end:
             break
     # Parent completion resumes unfinished shrink even with no new leaf.
-    main, main_shrinking = await coarsen(
+    main_shrinking = await coarsen(
         connection,
         main,
         through,
@@ -278,7 +222,7 @@ async def advance_views(
         main_shrinking,
         view_size=view_size,
     )
-    compact, compact_shrinking = await coarsen(
+    compact_shrinking = await coarsen(
         connection,
         compact,
         through,
@@ -302,75 +246,68 @@ async def advance_views(
 
 async def _sources(connection: AsyncConnection, keys: Sequence[Key]) -> dict[Key, str]:
     result: dict[Key, str] = {}
-    for window in batched(keys, COMPACTION_BATCH_SIZE):
-        leaves = [index for level, index in window if level == 0]
-        if leaves:
-            rows = (
-                (
-                    await connection.execute(
-                        select(
-                            memory_leaf.c.position,
-                            memory_leaf.c.note_id,
-                            memory_log.c.text.label("note_text"),
-                            memory_log.c.agent_submission,
-                            memory_log.c.synthesis,
-                            memory_log.c.created_at,
-                            source_record.c.id,
-                            source_record.c.native_event_id,
-                            source_record.c.part,
-                            source_record.c.part_count,
-                            source_record.c.role,
-                            source_record.c.kind,
-                            source_record.c.attributes,
-                            source_record.c.text,
-                            source_record.c.occurred_at,
-                            source_record.c.received_at,
-                            source_conversation.c.provider,
-                            source_conversation.c.machine,
-                            source_conversation.c.account,
-                            source_conversation.c.native_id,
-                        )
-                        .select_from(
-                            memory_leaf.outerjoin(
-                                memory_log, memory_log.c.id == memory_leaf.c.note_id
-                            )
-                            .outerjoin(
-                                source_record,
-                                source_record.c.id == memory_leaf.c.source_record_id,
-                            )
-                            .outerjoin(
-                                source_conversation,
-                                source_conversation.c.id
-                                == source_record.c.conversation_id,
-                            )
-                        )
-                        .where(memory_leaf.c.position.in_(leaves))
+    leaves = [index for level, index in keys if level == 0]
+    if leaves:
+        rows = (
+            (
+                await connection.execute(
+                    select(
+                        memory_leaf.c.position,
+                        memory_leaf.c.note_id,
+                        memory_log.c.text.label("note_text"),
+                        memory_log.c.agent_submission,
+                        memory_log.c.synthesis,
+                        memory_log.c.created_at,
+                        source_record.c.id,
+                        source_record.c.native_event_id,
+                        source_record.c.part,
+                        source_record.c.part_count,
+                        source_record.c.role,
+                        source_record.c.kind,
+                        source_record.c.attributes,
+                        source_record.c.text,
+                        source_record.c.occurred_at,
+                        source_record.c.received_at,
+                        source_conversation.c.provider,
+                        source_conversation.c.machine,
+                        source_conversation.c.account,
+                        source_conversation.c.native_id,
                     )
+                    .select_from(
+                        memory_leaf.outerjoin(
+                            memory_log, memory_log.c.id == memory_leaf.c.note_id
+                        )
+                        .outerjoin(
+                            source_record,
+                            source_record.c.id == memory_leaf.c.source_record_id,
+                        )
+                        .outerjoin(
+                            source_conversation,
+                            source_conversation.c.id == source_record.c.conversation_id,
+                        )
+                    )
+                    .where(memory_leaf.c.position.in_(leaves))
                 )
-                .mappings()
-                .all()
             )
-            if len(rows) != len(leaves):
-                raise MemoryError("not_found")
-            result.update(
-                ((0, cast(int, row["position"])), _render_leaf_source(row))
-                for row in rows
-            )
-        parents = {
-            (level, index): ((level - 1, 2 * index), (level - 1, 2 * index + 1))
-            for level, index in window
-            if level
-        }
-        children = await texts(
-            connection, [child for pair in parents.values() for child in pair]
+            .mappings()
+            .all()
         )
-        for parent, pair in parents.items():
-            if any(child not in children for child in pair):
-                raise MemoryError("unavailable")
-            result[parent] = "\n".join(
-                f"{item.start}+{item.count}|{item.text}"
-                for item in (node(child, children[child]) for child in pair)
-            )
+        result.update(
+            ((0, cast(int, row["position"])), _render_leaf_source(row)) for row in rows
+        )
+    parents = {
+        (level, index): ((level - 1, 2 * index), (level - 1, 2 * index + 1))
+        for level, index in keys
+        if level
+    }
+    children = await texts(
+        connection, [child for pair in parents.values() for child in pair]
+    )
+    for parent, pair in parents.items():
+        result[parent] = "\n".join(
+            f"{item.start}+{item.count}|{item.text}"
+            for item in (node(child, children[child]) for child in pair)
+        )
     return result
 
 
@@ -415,148 +352,96 @@ def _render_leaf_source(row: RowMapping) -> str:
     return header + "\n" + cast(str, row["text"])
 
 
-async def context_view(
-    connection: AsyncConnection, cutoff: int, view_size: ViewSize
-) -> tuple[Node, ...]:
-    state = (await connection.execute(select(memory_state))).mappings().one()
-    if type(cutoff) is not int or not 0 <= cutoff <= state["leaf_count"]:
-        raise MemoryError("invalid_input")
-    if cutoff > state["view_through"]:
-        raise MemoryError(
-            "compaction_blocked" if state["compaction_error"] else "unavailable"
-        )
-    full = await load_frontier(
-        connection, frontier(state["main_parts"]), state["view_through"]
-    )
-    clipped = await clip_nodes(connection, full, 0, cutoff)
-    clipped, _ = await coarsen(
-        connection,
-        clipped,
-        cutoff,
-        MAIN_LOWER_BYTES,
-        MAIN_UPPER_BYTES,
-        False,
-        view_size=view_size,
-    )
-    if rendered_size(clipped, cutoff, view_size) > MAIN_UPPER_BYTES:
-        raise MemoryError(
-            "compaction_blocked" if state["compaction_error"] else "unavailable"
-        )
-    return tuple(clipped)
-
-
 class Ready:
-    """A startup reconstruction and bounded leaf window; database commits are truth."""
+    """Reconstruct committed nodes once, then scan a bounded window of leaves."""
 
     def __init__(self) -> None:
         self.built: set[Key] | None = None
-        self.queue: list[tuple[int, int, Key]] = []
         self.queued: set[Key] = set()
         self.leaf_cursor = 0
 
-    def _push(self, item: Key) -> None:
-        assert self.built is not None
-        if item not in self.built and item not in self.queued:
-            level, index = item
-            heapq.heappush(self.queue, (index * 2**level, -(2**level), item))
-            self.queued.add(item)
-
-    def _parent(self, item: Key, total: int) -> None:
+    def _parent(self, item: Key) -> None:
         assert self.built is not None
         level, index = item
-        if (level, index ^ 1) in self.built and (index // 2 + 1) * 2 ** (
-            level + 1
-        ) <= total:
-            self._push((level + 1, index // 2))
+        parent = (level + 1, index // 2)
+        if (level, index ^ 1) in self.built and parent not in self.built:
+            self.queued.add(parent)
 
     def _fill(self, total: int) -> None:
-        while (
-            sum(item[0] == 0 for item in self.queued) < COMPACTION_READY_WINDOW
-            and self.leaf_cursor < total
-        ):
-            self._push((0, self.leaf_cursor))
+        assert self.built is not None
+        leaves = sum(level == 0 for level, _ in self.queued)
+        while leaves < COMPACTION_READY_WINDOW and self.leaf_cursor < total:
+            leaf = (0, self.leaf_cursor)
+            if leaf not in self.built:
+                self.queued.add(leaf)
+                leaves += 1
             self.leaf_cursor += 1
 
     async def next(
-        self, connection: AsyncConnection, cutoff: int | None, view_size: ViewSize
+        self, connection: AsyncConnection, view_size: ViewSize
     ) -> CompactionBatch | None:
         state = (await connection.execute(select(memory_state))).mappings().one()
         total = cast(int, state["leaf_count"])
-        if cutoff is not None and not 0 <= cutoff <= total:
-            raise MemoryError("invalid_input")
-        if state["compaction_error"] is not None:
-            raise MemoryError("compaction_blocked")
+        error = state["compaction_error"]
+        retry_after = error.get("retry_after") if error is not None else None
+        if retry_after is not None and datetime.now(UTC) < datetime.fromisoformat(
+            retry_after
+        ):
+            return None
         if self.built is None:
             self.built = set(
                 (
                     await connection.execute(
                         select(memory_node.c.level, memory_node.c.node_index)
                     )
-                )
-                .tuples()
-                .all()
+                ).tuples()
             )
             for item in self.built:
-                self._parent(item, total)
+                self._parent(item)
         self._fill(total)
         selected: set[Key] = set()
-        existing: set[Key] = set()
-        originals: dict[Key, str] = {}
         tasks: list[CompactionTask] = []
         copies: list[Node] = []
-        while self.queue:
-            eligible = [
-                value
-                for value in self.queue
-                if value[2] not in selected
-                and (cutoff is None or value[0] + -value[1] <= cutoff)
-            ]
-            if not eligible:
-                break
-            position, negative_count, item = min(eligible)
-            if item not in existing and item not in originals:
-                window = [
-                    candidate[2]
-                    for candidate in heapq.nsmallest(COMPACTION_BATCH_SIZE, eligible)
-                    if candidate[2] not in existing and candidate[2] not in originals
-                ]
-                existing.update(await texts(connection, window))
-                originals.update(
-                    await _sources(
-                        connection, [item for item in window if item not in existing]
-                    )
-                )
-            if item in existing:
-                self.queue.remove((position, negative_count, item))
-                heapq.heapify(self.queue)
-                self.queued.remove(item)
-                self.built.add(item)
-                existing.remove(item)
-                self._parent(item, total)
+        while eligible := self.queued - selected:
+            window = sorted(
+                eligible, key=lambda item: (item[1] * 2 ** item[0], -item[0])
+            )[:COMPACTION_BATCH_SIZE]
+            existing = await texts(connection, window)
+            if existing:
+                self.queued.difference_update(existing)
+                self.built.update(existing)
+                for item in existing:
+                    self._parent(item)
                 self._fill(total)
                 continue
-            count = -negative_count
-            original = originals.pop(item)
-            if len(original.encode()) <= NODE_HARD_BYTES:
-                if len(copies) == COMPACTION_READY_WINDOW:
-                    break
-                copies.append(node(item, original))
+            originals = await _sources(connection, window)
+            for item in window:
+                original = originals[item]
+                if len(original.encode()) <= NODE_HARD_BYTES:
+                    if len(copies) == COMPACTION_READY_WINDOW:
+                        break
+                    copies.append(node(item, original))
+                else:
+                    if len(tasks) == COMPACTION_BATCH_SIZE:
+                        break
+                    level, index = item
+                    count = 2**level
+                    tasks.append(
+                        CompactionTask(
+                            start=index * count, count=count, source=original
+                        )
+                    )
+                selected.add(item)
             else:
-                if len(tasks) == COMPACTION_BATCH_SIZE:
-                    break
-                tasks.append(
-                    CompactionTask(start=position, count=count, source=original)
-                )
-            selected.add(item)
-        if not tasks and not copies:
+                continue
+            break
+        if not selected:
             return None
         context_through = min(
             state["view_through"], min((task.start for task in tasks), default=0)
         )
-        compact = await load_frontier(
-            connection, frontier(state["compact_parts"]), state["view_through"]
-        )
-        prefix = await clip_nodes(connection, compact, 0, context_through)
+        compact = await load_frontier(connection, state["compact_parts"])
+        prefix = await clip_nodes(connection, compact, context_through)
         fitting: list[Node] = []
         actual = 0
         for item in prefix:
@@ -571,7 +456,6 @@ class Ready:
             tasks=tuple(tasks),
             copies=tuple(copies),
             context=render(fitting, actual, generation=ARCHIVE_GENERATION),
-            context_through=actual,
         )
 
 
@@ -580,126 +464,46 @@ async def complete_compaction(
     batch: CompactionBatch,
     results: Sequence[Node],
     view_size: ViewSize,
-) -> tuple[Node, ...]:
-    lock_started = perf_counter()
-    state = await lock_state(connection)
-    LOGGER.info(
-        "memory compaction state lock acquired: elapsed_ms=%.3f",
-        (perf_counter() - lock_started) * 1000,
-    )
-    expected = {key(task.start, task.count): task for task in batch.tasks}
-    returned = {key(result.start, result.count): result for result in results}
-    if (
-        (not batch.tasks and not batch.copies)
-        or len(expected) != len(batch.tasks)
-        or len(returned) != len(results)
-        or expected.keys() != returned.keys()
-    ):
-        raise MemoryError("invalid_input")
-    accepted: dict[Key, Node] = {}
-    for copied in batch.copies:
-        coordinates = key(copied.start, copied.count)
-        if (
-            coordinates in accepted
-            or coordinates in expected
-            or copied.start + copied.count > state["leaf_count"]
-        ):
-            raise MemoryError("invalid_input")
-        accepted[coordinates] = copied
-    if any(task.start + task.count > state["leaf_count"] for task in expected.values()):
-        raise MemoryError("invalid_input")
-    originals = await _sources(connection, [*accepted, *expected])
-    for coordinates, copied in accepted.items():
-        if copied.text != originals[coordinates]:
-            raise MemoryError("source_conflict")
-        bounded_text(copied.text, NODE_HARD_BYTES)
-    for coordinates, task in expected.items():
-        original = originals[coordinates]
-        if original != task.source or len(original.encode()) <= NODE_HARD_BYTES:
-            raise MemoryError("source_conflict")
-        result = returned[coordinates]
-        accepted[coordinates] = Node(
-            start=result.start,
-            count=result.count,
-            text=bounded_text(result.text.strip(), NODE_HARD_BYTES),
-        )
-    existing = await texts(connection, tuple(accepted))
-    if any(existing[item] != accepted[item].text for item in existing):
-        raise MemoryError("source_conflict")
-    values = [
-        {"level": item[0], "node_index": item[1], "text": value.text}
-        for item, value in accepted.items()
-        if item not in existing
-    ]
-    if values:
-        await connection.execute(insert(memory_node), values)
-    await advance_views(connection, state, view_size)
-    return tuple(sorted(accepted.values(), key=lambda item: (item.start, -item.count)))
-
-
-async def park_compaction(
-    connection: AsyncConnection, task: CompactionTask, code: str
-) -> None:
-    if code not in {"invalid_completion", "candidate_too_large", "inference_failed"}:
-        raise MemoryError("invalid_input")
-    await lock_state(connection)
-    await connection.execute(
-        update(memory_state)
-        .where(memory_state.c.id == 1)
-        .values(
-            compaction_error={"start": task.start, "count": task.count, "code": code}
-        )
-    )
-
-
-async def retry_compression(connection: AsyncConnection) -> None:
-    await lock_state(connection)
-    await connection.execute(
-        update(memory_state).where(memory_state.c.id == 1).values(compaction_error=None)
-    )
-
-
-async def rebuild(
-    connection: AsyncConnection,
-    start: int | None,
-    count: int | None,
-    view_size: ViewSize,
 ) -> None:
     state = await lock_state(connection)
-    if (start is None) != (count is None):
-        raise MemoryError("invalid_input")
-    if start is None:
-        await connection.execute(delete(memory_node))
-        for table in (memory_log, memory_summary, source_record):
-            await connection.execute(update(table).values(embedding=None))
-            await connection.execute(text(f"REINDEX TABLE {table.name}"))
-    else:
-        assert count is not None
-        coordinates = key(start, count)
-        if start + count > state["leaf_count"]:
-            raise MemoryError("invalid_input")
-        ancestors: list[Key] = []
-        level, index = coordinates
-        while (index + 1) * 2**level <= state["leaf_count"]:
-            ancestors.append((level, index))
-            index //= 2
-            level += 1
+    accepted = {key(copy.start, copy.count): copy.text for copy in batch.copies}
+    for result in results:
+        accepted[key(result.start, result.count)] = bounded_text(
+            result.text.strip(), NODE_HARD_BYTES
+        )
+    await connection.execute(
+        insert(memory_node),
+        [
+            {"level": level, "node_index": index, "text": text}
+            for (level, index), text in accepted.items()
+        ],
+    )
+    error = state["compaction_error"]
+    if error is not None and key(error["start"], error["count"]) in accepted:
         await connection.execute(
-            delete(memory_node).where(
-                tuple_(memory_node.c.level, memory_node.c.node_index).in_(ancestors)
-            )
+            update(memory_state)
+            .where(memory_state.c.id == 1)
+            .values(compaction_error=null())
         )
+    await advance_views(connection, state, view_size)
+
+
+async def park_compaction(connection: AsyncConnection, task: CompactionTask) -> None:
+    state = await lock_state(connection)
+    existing = state["compaction_error"]
+    attempts = (existing.get("attempts") or 1) + 1 if existing is not None else 1
+    retry_after = datetime.now(UTC) + timedelta(
+        minutes=min(5 * 2 ** (attempts - 1), 60)
+    )
     await connection.execute(
         update(memory_state)
         .where(memory_state.c.id == 1)
         .values(
-            view_through=0,
-            main_parts=[],
-            compact_parts=[],
-            main_shrinking=False,
-            compact_shrinking=False,
-            compaction_error=None,
+            compaction_error={
+                "start": task.start,
+                "count": task.count,
+                "attempts": attempts,
+                "retry_after": retry_after.isoformat(),
+            }
         )
     )
-    refreshed = (await connection.execute(select(memory_state))).mappings().one()
-    await advance_views(connection, refreshed, view_size)

@@ -16,12 +16,11 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from sqlalchemy.sql.elements import ColumnElement
 
-from . import archive, dreaming, nexus, retrieval, tree
+from . import archive, nexus, retrieval, tree
 from .nexus import NexusIngest, NexusReceipt
 from .policy import (
     ARCHIVE_GENERATION,
     CURSOR_CHARACTERS,
-    EMBEDDING_BATCH_SIZE,
     EXCHANGE_BYTES,
     MAIN_UPPER_BYTES,
     POSITION_NOTICE,
@@ -34,11 +33,9 @@ from .policy import (
     MemoryError,
     encoded_size,
     utf8_size,
-    validate_embedding,
 )
 from .schema import (
     RECORD_TABLES,
-    embedding_text,
     memory_lane,
     memory_leaf,
     memory_log,
@@ -51,7 +48,6 @@ from .types import (
     CompactionBatch,
     ConversationReceipt,
     DateResult,
-    DreamInput,
     Event,
     Exchange,
     Lane,
@@ -60,6 +56,7 @@ from .types import (
     Occurrence,
     OpenInput,
     OpenPage,
+    RangeReference,
     ReadyView,
     RecordReference,
     SearchInput,
@@ -200,9 +197,6 @@ class MemoryStore:
     park_capture = staticmethod(archive.park_capture)
     retry_capture = staticmethod(archive.retry_capture)
     park_compaction = staticmethod(tree.park_compaction)
-    retry_compression = staticmethod(tree.retry_compression)
-    complete_dream = staticmethod(dreaming.complete_dream)
-    claim_nightly = staticmethod(dreaming.claim_nightly)
 
     def __init__(
         self,
@@ -297,28 +291,18 @@ class MemoryStore:
             raise MemoryError("invalid_input")
         return admitted if cutoff is None else cutoff
 
-    async def main_view(self, cutoff: int) -> tuple[Node, ...]:
-        async with self._read() as connection:
-            return await tree.context_view(connection, cutoff, self._view_size)
-
-    async def next_compaction(
-        self, connection: AsyncConnection, cutoff: int | None = None
-    ) -> CompactionBatch | None:
-        if not connection.in_transaction():
-            raise MemoryError("invalid_input")
+    async def next_compaction(self) -> CompactionBatch | None:
         # Only committed nodes enter the queue; a caller rollback remains retryable.
         async with self._read() as reader:
-            return await self._ready.next(reader, cutoff, self._view_size)
+            return await self._ready.next(reader, self._view_size)
 
     async def complete_compaction(
         self,
         connection: AsyncConnection,
         batch: CompactionBatch,
         results: Sequence[Node],
-    ) -> tuple[Node, ...]:
-        return await tree.complete_compaction(
-            connection, batch, results, self._view_size
-        )
+    ) -> None:
+        await tree.complete_compaction(connection, batch, results, self._view_size)
 
     async def ready_view(self, cutoff: int | None = None) -> ReadyView:
         async with self._read() as connection:
@@ -361,10 +345,8 @@ class MemoryStore:
                 raise MemoryError("unavailable")
             state = (await connection.execute(select(memory_state))).mappings().one()
             through = min(admitted, state["view_through"])
-            full = await tree.load_frontier(
-                connection, tree.frontier(state["main_parts"]), state["view_through"]
-            )
-            nodes = await tree.clip_nodes(connection, full, 0, through)
+            full = await tree.load_frontier(connection, state["main_parts"])
+            nodes = await tree.clip_nodes(connection, full, through)
 
             def value(items: Sequence[Node]) -> ReadyView:
                 return ReadyView(
@@ -462,6 +444,7 @@ class MemoryStore:
     ) -> ZoomResult:
         if generation != ARCHIVE_GENERATION:
             raise MemoryError("retired_range")
+        RangeReference(start=start, count=count)
         coordinates = tree.key(start, count)
         async with self._read() as connection:
             admitted = await self._cutoff(connection, cutoff)
@@ -586,26 +569,6 @@ class MemoryStore:
                 self._result_size,
             )
 
-    async def dream_input(self, cutoff: int | None = None) -> DreamInput:
-        async with self._read() as connection:
-            return await dreaming.dream_input(
-                connection, await self._cutoff(connection, cutoff), self._view_size
-            )
-
-    async def rebuild(
-        self,
-        connection: AsyncConnection,
-        start: int | None = None,
-        count: int | None = None,
-        *,
-        generation: int = 1,
-    ) -> None:
-        if start is not None and generation != ARCHIVE_GENERATION:
-            raise MemoryError("retired_range")
-        await tree.rebuild(connection, start, count, self._view_size)
-        self._ready = tree.Ready()
-        self._snapshots.clear()
-
     async def embedding_candidates(
         self,
         limit: int,
@@ -613,8 +576,6 @@ class MemoryStore:
         after: EmbeddingKey | None = None,
         through: EmbeddingKey | None = None,
     ) -> tuple[EmbeddingCandidate, ...]:
-        if type(limit) is not int or not 1 <= limit <= EMBEDDING_BATCH_SIZE:
-            raise MemoryError("invalid_input")
         async with self._read() as connection:
             cutoff = await self._cutoff(connection, None)
             rows = retrieval.embedding_rows(cutoff).c
@@ -660,64 +621,34 @@ class MemoryStore:
         connection: AsyncConnection,
         values: Sequence[tuple[RecordReference, Sequence[float]]],
     ) -> int:
-        if not connection.in_transaction():
-            raise MemoryError("invalid_input")
-        if len({(ref.store, ref.id) for ref, _ in values}) != len(values):
-            raise MemoryError("invalid_input")
-        prepared = tuple(
-            (reference, validate_embedding(vector)) for reference, vector in values
-        )
-        cutoff = await self._cutoff(connection, None)
-        for reference, vector in prepared:
+        for reference, vector in values:
             table = RECORD_TABLES[reference.store]
             identifier = await connection.scalar(
                 update(table)
-                .where(
-                    table.c.id == reference.id,
-                    table.c.embedding.is_(None),
-                    retrieval.visible(reference.store, cutoff),
-                    embedding_text(reference.store),
-                )
+                .where(table.c.id == reference.id, table.c.embedding.is_(None))
                 .values(embedding=vector)
                 .returning(table.c.id)
             )
             if identifier is None:
                 raise MemoryError("not_found")
-        return len(prepared)
+        return len(values)
 
     async def status(self) -> dict[str, JsonValue]:
         async with self._read() as connection:
-            state = dict(
-                (await connection.execute(select(memory_state))).mappings().one()
-            )
-            total = cast(int, state["leaf_count"])
-            built = int(
-                await connection.scalar(select(func.count()).select_from(memory_node))
-                or 0
-            )
-            eligible = int(
-                await connection.scalar(
-                    select(func.count())
-                    .select_from(
-                        memory_leaf.outerjoin(
-                            memory_log, memory_leaf.c.note_id == memory_log.c.id
-                        )
-                    )
-                    .where(
-                        memory_leaf.c.position >= state["dream_through"],
-                        memory_log.c.synthesis.is_(None),
+            total, through, error, built, gaps = (
+                await connection.execute(
+                    select(
+                        memory_state.c.leaf_count,
+                        memory_state.c.view_through,
+                        memory_state.c.compaction_error,
+                        select(func.count()).select_from(memory_node).scalar_subquery(),
+                        select(func.count())
+                        .select_from(source_record)
+                        .where(source_record.c.kind == "gap")
+                        .scalar_subquery(),
                     )
                 )
-                or 0
-            )
-            gaps = int(
-                await connection.scalar(
-                    select(func.count())
-                    .select_from(source_record)
-                    .where(source_record.c.kind == "gap")
-                )
-                or 0
-            )
+            ).one()
             lanes = (await connection.execute(select(memory_lane))).mappings().all()
             conversations = (
                 (
@@ -771,16 +702,9 @@ class MemoryStore:
             return {
                 "compression": {
                     "leaf_count": total,
-                    "view_through": state["view_through"],
+                    "view_through": through,
                     "missing_nodes": 2 * total - total.bit_count() - built,
-                    "compaction_error": cast(JsonValue, state["compaction_error"]),
-                },
-                "dreaming": {
-                    "dream_through": state["dream_through"],
-                    "eligible_backlog": eligible,
-                    "last_nightly_attempt_at": str(state["last_nightly_attempt_at"])
-                    if state["last_nightly_attempt_at"]
-                    else None,
+                    "compaction_error": error,
                 },
                 "embedding": {
                     "eligible": embedding_eligible,

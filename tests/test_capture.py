@@ -6,9 +6,10 @@ import os
 import unittest
 from datetime import UTC, datetime, timedelta, timezone
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from llm_tools.schema import strict_encode
+from pydantic import ValidationError
 from sqlalchemy import func, insert, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
@@ -20,9 +21,13 @@ from universal_memory import (
     Lane,
     MemoryError,
     MemoryStore,
+    NexusSubmission,
     OpenInput,
+    Submission,
+    TailscaleSubmission,
     collect_ready_view,
     memory_reference_attributes,
+    note_id,
     render_ready_view,
 )
 from universal_memory.policy import (
@@ -63,6 +68,68 @@ from universal_memory.types import (
 
 def text_result_size(value: object) -> int:
     return len(json.dumps(canonical_json(value), ensure_ascii=False).encode())
+
+
+class NoteIdentity(unittest.TestCase):
+    def test_jarvis_label_has_a_separate_namespace(self) -> None:
+        identifier = uuid4()
+        native = Submission(
+            kind="native",
+            machine="devbox",
+            account="jarvis",
+            provider="jarvis",
+            submission_id=identifier,
+        )
+        # /v1/mcp/jarvis can have the very same identity tuple as native jarvis.
+        remote = TailscaleSubmission(
+            principal="devbox", label="jarvis", submission_id=identifier
+        )
+        identity = canonical_json(["devbox", "jarvis", str(identifier)])
+        self.assertEqual(
+            note_id(native),
+            uuid5(NAMESPACE_URL, "urn:jarvis:memory-save-note:" + identity),
+        )
+        self.assertEqual(
+            note_id(remote), uuid5(NAMESPACE_URL, "urn:memory:save-note:v2:" + identity)
+        )
+        self.assertNotEqual(note_id(remote), note_id(native))
+        nexus = NexusSubmission(
+            kind="nexus",
+            client="nexus-owner",
+            owner_user_id=uuid4(),
+            submission_id=identifier,
+        )
+        self.assertEqual(
+            note_id(nexus),
+            uuid5(
+                NAMESPACE_URL,
+                "urn:jarvis:memory-save-note:"
+                + canonical_json(
+                    ["nexus-owner", str(nexus.owner_user_id), str(identifier)]
+                ),
+            ),
+        )
+
+    def test_tailscale_provenance_bounds(self) -> None:
+        valid = TailscaleSubmission(
+            principal="é" * 128, label="a" + "_-" * 31 + "0", submission_id=uuid4()
+        )
+        for field, value in (
+            ("principal", ""),
+            ("principal", "é" * 129),
+            ("label", "a" * 65),
+            ("label", "A"),
+            ("label", "-a"),
+            ("label", "bad.label"),
+            ("label", "a\n"),
+            ("native_conversation_id", " "),
+            ("computed_name", "desktop"),
+        ):
+            with (
+                self.subTest(field=field, value=value),
+                self.assertRaises(ValidationError),
+            ):
+                TailscaleSubmission.model_validate({**valid.model_dump(), field: value})
 
 
 class PublicReadResults(unittest.TestCase):
@@ -400,9 +467,9 @@ class Capture(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(
             text_result_size(opened.model_dump(mode="json")), RESULT_BYTES
         )
+        task = await self.store.next_compaction()
+        assert task is not None and task.copies and not task.tasks
         async with self.engine.begin() as connection:
-            task = await self.store.next_compaction(connection)
-            assert task is not None and task.copies and not task.tasks
             await self.store.complete_compaction(connection, task, ())
         zoomed = await self.store.zoom(0, 1, generation=ARCHIVE_GENERATION)
         assert zoomed.record is not None

@@ -28,8 +28,7 @@ READ_STATEMENT_SECONDS, READ_POOL_SIZE = 5, 4
 VIEW_SNAPSHOTS = 32
 CURSOR_CHARACTERS = 128
 OPEN_IDENTITIES = 20
-DREAM_SEED_BYTES, DREAM_SAMPLE_BYTES = 64_000, 8_000
-DREAM_NOTES, DREAM_RESULT_BYTES, DREAM_REFERENCES = 8, 32_768, 16
+DREAM_REFERENCES = 16
 EMBEDDING_DIMENSIONS = 1536
 EMBEDDING_BATCH_SIZE = 32
 # Python 3.12 str.isspace(), also used by PostgreSQL btrim.
@@ -101,12 +100,12 @@ def utf8_size(value: str) -> int:
     return len(value.encode())
 
 
-def bounded_text(value: str, maximum: int, *, nonblank: bool = True) -> str:
+def bounded_text(value: str, maximum: int) -> str:
     try:
         valid = len(value.encode()) <= maximum
     except UnicodeEncodeError:
         valid = False
-    if not valid or "\x00" in value or (nonblank and not value.strip()):
+    if not valid or "\x00" in value or not value.strip():
         raise MemoryError("invalid_input")
     return value
 

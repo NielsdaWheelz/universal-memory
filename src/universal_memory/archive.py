@@ -6,7 +6,7 @@ from typing import cast, get_args
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from psycopg.errors import UniqueViolation
-from sqlalchemy import Select, func, insert, select, update
+from sqlalchemy import func, insert, select, update
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
@@ -22,7 +22,6 @@ from .policy import (
     canonical_json,
     encoded_size,
     split_text,
-    validate_association,
     validate_note,
 )
 from .schema import (
@@ -45,58 +44,9 @@ from .types import (
     Occurrence,
     Provenance,
     Submission,
+    TailscaleSubmission,
     build_record,
 )
-
-
-def historical_workers() -> Select[tuple[UUID]]:
-    """Recover worker identity from the pre-cut native projection."""
-    child = source_conversation.alias("child")
-    parent = source_conversation.alias("parent")
-    result = source_record.alias("result")
-    call = source_record.alias("call")
-    delivered = (
-        select(result.c.id)
-        .select_from(parent.join(result, result.c.conversation_id == parent.c.id))
-        .where(
-            parent.c.native_id == child.c.parent_native_id,
-            parent.c.provider == child.c.provider,
-            parent.c.machine == child.c.machine,
-            parent.c.account == child.c.account,
-            result.c.kind == "tool_result",
-            result.c.part == 0,
-            result.c.attributes["child_native_id"].astext == child.c.native_id,
-        )
-    )
-    spawned = delivered.where(
-        select(call.c.id)
-        .where(
-            call.c.conversation_id == parent.c.id,
-            call.c.kind == "tool_call",
-            call.c.part == 0,
-            call.c.attributes["native_call_id"].astext
-            == result.c.attributes["native_call_id"].astext,
-            call.c.attributes["tool_name"].astext == "spawnAgent",
-        )
-        .exists()
-    )
-    return select(child.c.id).where(
-        (
-            (child.c.provider == "codex")
-            & (
-                (child.c.relation == "child")
-                | ((child.c.relation == "fork") & spawned.exists())
-            )
-        )
-        | (
-            (child.c.provider == "claude")
-            & (child.c.relation == "child")
-            & (
-                child.c.native_id.op("~")(r"^workflow/[^/]+/[^/]+$")
-                | delivered.exists()
-            )
-        )
-    )
 
 
 async def lock_state(connection: AsyncConnection) -> RowMapping:
@@ -467,18 +417,17 @@ async def insert_events(
             leaves.append({"position": position, "source_record_id": record_id})
             sequence += 1
             position += 1
-    if records:
-        try:
-            async with connection.begin_nested():
-                await connection.execute(insert(source_record), records)
-        except IntegrityError as error:
-            if (
-                isinstance(error.orig, UniqueViolation)
-                and error.orig.diag.constraint_name == "retired_source_identity"
-            ):
-                raise MemoryError("source_conflict") from error
-            raise
-        await connection.execute(insert(memory_leaf), leaves)
+    try:
+        async with connection.begin_nested():
+            await connection.execute(insert(source_record), records)
+    except IntegrityError as error:
+        if (
+            isinstance(error.orig, UniqueViolation)
+            and error.orig.diag.constraint_name == "retired_source_identity"
+        ):
+            raise MemoryError("source_conflict") from error
+        raise
+    await connection.execute(insert(memory_leaf), leaves)
     await connection.execute(
         update(memory_state).where(memory_state.c.id == 1).values(leaf_count=position)
     )
@@ -673,6 +622,14 @@ async def append_main_events(
 
 
 def note_id(submission: NoteProducer) -> UUID:
+    if isinstance(submission, TailscaleSubmission):
+        return uuid5(
+            NAMESPACE_URL,
+            "urn:memory:save-note:v2:"
+            + canonical_json(
+                [submission.principal, submission.label, str(submission.submission_id)]
+            ),
+        )
     identity = (
         [submission.machine, submission.account, str(submission.submission_id)]
         if isinstance(submission, Submission)
@@ -692,27 +649,29 @@ async def recover_note(
     connection: AsyncConnection, text: str, submission: NoteProducer
 ) -> NoteReceipt | None:
     validate_note(text)
-    validate_association(submission.native_conversation_id)
+    return await _existing_note(connection, note_id(submission), text, submission)
+
+
+async def _existing_note(
+    connection: AsyncConnection, identifier: UUID, text: str, submission: NoteProducer
+) -> NoteReceipt | None:
     row = (
-        (
-            await connection.execute(
-                select(memory_log).where(memory_log.c.id == note_id(submission))
-            )
+        await connection.execute(
+            select(
+                memory_log.c.text,
+                memory_log.c.agent_submission,
+                memory_log.c.created_at,
+            ).where(memory_log.c.id == identifier)
         )
-        .mappings()
-        .one_or_none()
-    )
+    ).one_or_none()
     if row is None:
         return None
-    if (
-        row["text"] != text
-        or row["agent_submission"] != submission.model_dump(mode="json")
-        or row["synthesis"] is not None
-    ):
+    body, producer, created_at = row
+    if body != text or producer != submission.model_dump(mode="json"):
         raise MemoryError("submission_conflict")
     return NoteReceipt(
-        id=row["id"],
-        created_at=row["created_at"],
+        id=identifier,
+        created_at=created_at,
         native_conversation_id=submission.native_conversation_id,
     )
 
@@ -723,50 +682,32 @@ async def append_note(
     submission: NoteProducer,
 ) -> NoteReceipt:
     validate_note(text)
-    validate_association(submission.native_conversation_id)
-    state = await lock_state(connection)
     identifier = note_id(submission)
-    provenance = submission.model_dump(mode="json")
-    row = (
-        (
-            await connection.execute(
-                select(memory_log).where(memory_log.c.id == identifier)
-            )
+    state = await lock_state(connection)
+    receipt = await _existing_note(connection, identifier, text, submission)
+    if receipt is not None:
+        return receipt
+    created_at = await connection.scalar(
+        insert(memory_log)
+        .values(
+            id=identifier,
+            text=text,
+            agent_submission=submission.model_dump(mode="json"),
         )
-        .mappings()
-        .one_or_none()
+        .returning(memory_log.c.created_at)
     )
-    if row is not None:
-        if (
-            row["text"] != text
-            or row["agent_submission"] != provenance
-            or row["synthesis"] is not None
-        ):
-            raise MemoryError("submission_conflict")
-    else:
-        row = (
-            (
-                await connection.execute(
-                    insert(memory_log)
-                    .values(id=identifier, text=text, agent_submission=provenance)
-                    .returning(memory_log)
-                )
-            )
-            .mappings()
-            .one()
-        )
-        position = cast(int, state["leaf_count"])
-        await connection.execute(
-            insert(memory_leaf).values(position=position, note_id=identifier)
-        )
-        await connection.execute(
-            update(memory_state)
-            .where(memory_state.c.id == 1)
-            .values(leaf_count=position + 1)
-        )
+    position = cast(int, state["leaf_count"])
+    await connection.execute(
+        insert(memory_leaf).values(position=position, note_id=identifier)
+    )
+    await connection.execute(
+        update(memory_state)
+        .where(memory_state.c.id == 1)
+        .values(leaf_count=position + 1)
+    )
     return NoteReceipt(
         id=identifier,
-        created_at=row["created_at"],
+        created_at=cast(datetime, created_at),
         native_conversation_id=submission.native_conversation_id,
     )
 

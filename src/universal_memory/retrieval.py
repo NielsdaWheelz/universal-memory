@@ -43,7 +43,6 @@ from .policy import (
     canonical_json,
     clip_utf8,
     encoded_size,
-    validate_embedding,
 )
 from .schema import (
     RECORD_TABLES,
@@ -76,6 +75,7 @@ from .types import (
     Store,
     Submission,
     Synthesis,
+    TailscaleSubmission,
     WindowStop,
     ZoomResult,
     build_record,
@@ -612,7 +612,16 @@ async def record(
         if identity.store == "memory_log" and row["synthesis"]
         else None
     )
-    native = submission if isinstance(submission, Submission) else None
+    if isinstance(submission, Submission):
+        provider, machine, account = (
+            submission.provider,
+            submission.machine,
+            submission.account,
+        )
+    elif isinstance(submission, TailscaleSubmission):
+        provider, machine, account = None, submission.principal, submission.label
+    else:
+        provider, machine, account = None, None, None
     return build_record(
         store=identity.store,
         id=row["id"],
@@ -620,9 +629,9 @@ async def record(
         role="agent" if submission or synthesis else "unknown",
         text=row["text"],
         provenance=Provenance(
-            provider=native.provider if native else None,
-            machine=native.machine if native else None,
-            account=native.account if native else None,
+            provider=provider,
+            machine=machine,
+            account=account,
             native_conversation_id=submission.native_conversation_id
             if submission
             else None,
@@ -948,7 +957,6 @@ async def search(
     cutoff: int,
     size: ResultSize,
 ) -> SearchResult:
-    embedding = validate_embedding(vector)
     lexical: list[Select[tuple[object, ...]]] = []
     semantic: list[Select[tuple[object, ...]]] = []
     missing = 0
@@ -994,7 +1002,7 @@ async def search(
                     table.c.id,
                     literal(store).label("store"),
                     stored_at.label("stored_at"),
-                    table.c.embedding.cosine_distance(embedding).label("rank"),
+                    table.c.embedding.cosine_distance(vector).label("rank"),
                 ).where(eligible, table.c.embedding.is_not(None)),
             )
         )

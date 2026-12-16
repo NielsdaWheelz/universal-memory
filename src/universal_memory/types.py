@@ -25,10 +25,7 @@ from pydantic import (
 from .policy import (
     ARCHIVE_GENERATION,
     BATCH_EVENTS,
-    COMPACTION_BATCH_SIZE,
-    COMPACTION_READY_WINDOW,
     CURSOR_CHARACTERS,
-    DREAM_NOTES,
     DREAM_REFERENCES,
     EVENT_BYTES,
     OPEN_IDENTITIES,
@@ -680,7 +677,23 @@ class NexusSubmission(Closed):
         return self
 
 
-type NoteProducer = Annotated[Submission | NexusSubmission, Field(discriminator="kind")]
+class TailscaleSubmission(Closed):
+    kind: Literal["tailscale"] = "tailscale"
+    principal: str
+    label: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
+    submission_id: UUID
+    native_conversation_id: str | None = None
+
+    @model_validator(mode="after")
+    def valid_provenance(self) -> Self:
+        bounded_text(self.principal, 256)
+        validate_association(self.native_conversation_id)
+        return self
+
+
+type NoteProducer = Annotated[
+    Submission | NexusSubmission | TailscaleSubmission, Field(discriminator="kind")
+]
 
 
 class NoteReceipt(Closed):
@@ -875,42 +888,9 @@ class CompactionTask(Closed):
 
 
 class CompactionBatch(Closed):
-    tasks: tuple[CompactionTask, ...] = Field(max_length=COMPACTION_BATCH_SIZE)
-    copies: tuple[Node, ...] = Field(max_length=COMPACTION_READY_WINDOW)
+    tasks: tuple[CompactionTask, ...]
+    copies: tuple[Node, ...]
     context: str
-    context_through: int
-
-    @model_validator(mode="after")
-    def nonempty(self) -> Self:
-        if not self.tasks and not self.copies:
-            raise ValueError("compaction batch is empty")
-        return self
-
-
-class Sample(Closed):
-    store: Store
-    id: UUID
-    nodes: tuple[Node, ...]
-    partial_coverage: bool
-
-
-class DreamInput(Closed):
-    generation: ArchiveGeneration = Field(default=1, exclude_if=lambda n: n == 1)
-    seed_start: int
-    seed_end: int
-    cutoff: int
-    nodes: tuple[Node, ...]
-    sample: tuple[Sample, ...]
-    references: tuple[Reference, ...]
-
-
-class DreamNote(Closed):
-    text: str
-    references: tuple[Reference, ...] = Field(min_length=1, max_length=DREAM_REFERENCES)
-
-
-class DreamResult(Closed):
-    notes: tuple[DreamNote, ...] = Field(max_length=DREAM_NOTES)
 
 
 class ViewPage(Closed):

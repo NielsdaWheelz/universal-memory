@@ -6,7 +6,6 @@ from .store import (
     render_nexus_ready_view,
     render_ready_view,
 )
-from .tree import render_dream_view
 from .types import (
     BaselineError,
     CompactionBatch,
@@ -15,9 +14,6 @@ from .types import (
     ConversationReceipt,
     DateInput,
     DateResult,
-    DreamInput,
-    DreamNote,
-    DreamResult,
     Event,
     EventIdentity,
     Lane,
@@ -36,6 +32,7 @@ from .types import (
     SearchInput,
     SearchResult,
     Submission,
+    TailscaleSubmission,
     ViewInput,
     ViewPage,
     ZoomInput,
@@ -52,9 +49,6 @@ __all__ = [
     "ConversationReceipt",
     "DateInput",
     "DateResult",
-    "DreamInput",
-    "DreamNote",
-    "DreamResult",
     "Event",
     "EventIdentity",
     "Lane",
@@ -75,6 +69,7 @@ __all__ = [
     "SearchInput",
     "SearchResult",
     "Submission",
+    "TailscaleSubmission",
     "ViewInput",
     "ViewPage",
     "ZoomInput",
@@ -83,7 +78,6 @@ __all__ = [
     "memory_reference_attributes",
     "normalize_event",
     "note_id",
-    "render_dream_view",
     "render_nexus_ready_view",
     "render_ready_view",
 ]
